@@ -97,6 +97,8 @@ POPUP_OFF = (
     "the sudo password popup is off; turn on 'Ask for the sudo password in "
     "jarvis-app and on phones' (Settings, Safety) or run it in a terminal"
 )
+# What it prints there when the user cancels the popup.
+CANCELLED = "the sudo password popup was cancelled, so sudo did not run its command"
 
 
 def helper_path() -> str:
@@ -712,6 +714,12 @@ class AskpassRelay:
                 password = answer.result()
                 if password is None:
                     outcome = "cancelled"
+                    # A killed sudo prints nothing, so a job's output read
+                    # only "signal: killed" and the model guessed why.
+                    try:
+                        await self._write(writer, {"error": CANCELLED})
+                    except OSError:
+                        pass
                     self._kill(vetted.sudo, self._proc)
                 else:
                     outcome = "answered"

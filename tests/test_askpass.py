@@ -449,7 +449,9 @@ class TestRelay:
             assert d.relay.cancel(request["id"]) is None
             assert (await d.done())["outcome"] == "cancelled"
             assert d.killed == [400]
-            assert await reader.readline() == b"", "the helper hears nothing"
+            assert json.loads(await reader.readline()) == {
+                "error": askpass.CANCELLED
+            }, "the helper says why, where sudo was run"
             writer.close()
 
     async def test_when_the_dmcp_that_asked_goes_away_its_sudo_goes(
@@ -1237,6 +1239,7 @@ def test_dispatch_hands_sudo_its_askpass(monkeypatch):
     "reply, said",
     [
         ({"error": askpass.POPUP_OFF}, f"jarvis askpass: {askpass.POPUP_OFF}\n"),
+        ({"error": askpass.CANCELLED}, f"jarvis askpass: {askpass.CANCELLED}\n"),
         ({"cancel": True}, ""),
         (None, ""),
     ],
