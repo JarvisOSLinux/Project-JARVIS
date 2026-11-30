@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import json
+from contextvars import ContextVar
 from logging import Logger
-from typing import Any
+from typing import Any, Optional
 
 from ..config import Config
 from ..core.setup_queue import (
@@ -14,7 +15,7 @@ from ..core.setup_queue import (
     value_error,
 )
 from ..core.skill_store import delete_skill, save_skill
-from . import action_events
+from . import action_events, turns
 from .goal_updates import apply_goal_updates, open_while_sending
 from .llm_bridge import ask_llm
 from .output_hooks import emit_activity, get_embeddings, persist_assistant_turn
@@ -332,12 +333,11 @@ async def _queue_setup(
     note: str = "",
 ) -> None:
     """Record a pending setup, offer the form where there is one, tell the model."""
-    active = app.goals.get_active_goals()
     pending = app.setups.add(
         server_id,
         manifest,
         missing,
-        active[-1] if active else None,
+        turns.working_for(app),
         kind=kind,
         props=props,
         proposed=proposed,
@@ -834,6 +834,25 @@ def _split_task_tails(tasks: list) -> tuple[list, list]:
     return rows, tails
 
 
+# The last step of the turn running in this task: (action, goal_id, depth).
+_LAST_STEP: ContextVar[Optional[tuple]] = ContextVar("jarvis_last_step", default=None)
+
+
+def _checked_just_now(parsed: dict, depth: int) -> bool:
+    """True for a status check that comes straight after the same check.
+
+    Each status check asks the model again, and during a system update it
+    chose another check each time, every 10 to 30 s, until the chain limit
+    ("I got stuck in a loop"): it said nothing to the user, and the job's
+    reminders were dropped all along because a turn of its request was
+    running (2026-11-30).
+    """
+    step = (parsed.get("action"), parsed.get("goal_id"), depth)
+    previous = _LAST_STEP.get()
+    _LAST_STEP.set(step)
+    return step[0] == "status" and previous == ("status", step[1], depth - 1)
+
+
 async def _handle_status(
     app: Any,
     logger: Logger,
@@ -865,8 +884,6 @@ async def _handle_status(
     held_output = await app.dispatch.get_task_output(held_pids) if held_pids else ""
     if goal and held_output:
         # Their own EXITs may still wait for the request's turn (#284).
-        from . import turns
-
         turns.saw_results(app, held_pids)
 
     context = build_root_context(app, logger)
@@ -1013,6 +1030,13 @@ async def act_on_root_response(
 
     action = parsed["action"]
     logger.info(f"JARVIS: Root action='{action}'")
+    if _checked_just_now(parsed, depth):
+        logger.info(
+            f"JARVIS: a second status check of goal [{parsed.get('goal_id')}] in a "
+            "row; ending the turn: its reminders and its end come as turns of their own"
+        )
+        apply_goal_updates(app, parsed.get("goal_updates", []))
+        return
     _say_comment(app, response, action)
     if action == "respond":
         emit_activity(app, "Composing response…", kind="llm")

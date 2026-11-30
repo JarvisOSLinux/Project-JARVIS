@@ -25,19 +25,30 @@ progressing…"). A request now has one lane:
   between had planned again, so one request showed nine cards, and
   approving the stale ones ran steps the model had moved past, a password
   popup each (2026-11-30). A request that ends closes its waiting cards
-  (`close_cards`), so approving one later cannot start it again.
+  (`close_cards`), so approving one later cannot start it again;
+- a turn's actions belong to its own request (`working_for`), not to the
+  newest one. With a wishlist question asked after a system update, every
+  update turn filed its card under the wishlist, never saw a card of its
+  own waiting, and showed another: three cards for one "Y" (2026-11-30).
+  And while any card of the chat waits, a plain reminder starts no turn:
+  the user has a question in front of them, and the next reminder after
+  their answer carries anything new.
 """
 
 from __future__ import annotations
 
 import asyncio
 from contextlib import asynccontextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from logging import Logger
 from typing import Any, AsyncIterator, Awaitable, Callable, Dict, List, Optional
 
 # How long a signal waits for the request's other tasks before its turn.
 COALESCE_SECONDS = 1.0
+
+# The request whose turn runs, in the task that runs it.
+_TURN_FOR: ContextVar[Optional[str]] = ContextVar("jarvis_turn_for", default=None)
 
 
 @dataclass
@@ -105,11 +116,24 @@ async def turn(app: Any, goal_id: Optional[str]) -> AsyncIterator[None]:
         yield
         return
     lane = _lane(app, goal_id)
+    token = _TURN_FOR.set(goal_id)
     try:
         async with lane.lock:
             yield
     finally:
+        _TURN_FOR.reset(token)
         _release(app, goal_id, lane)
+
+
+def working_for(app: Any) -> Any:
+    """The open request a turn's actions belong to: its own, else the newest."""
+    goals = getattr(app, "goals", None)
+    active = goals.get_active_goals() if goals is not None else []
+    goal_id = _TURN_FOR.get()
+    for goal in active:
+        if goal.id == goal_id:
+            return goal
+    return active[-1] if active else None
 
 
 async def deliver(
@@ -143,10 +167,13 @@ async def deliver(
         while lane.pending:
             async with lane.lock:
                 batch, lane.pending = lane.pending, []
+                token = _TURN_FOR.set(goal_id)
                 try:
                     await answer(batch)
                 except Exception as e:  # one failed turn must not strand the rest
                     logger.error(f"JARVIS: a signal turn failed: {e}", exc_info=e)
+                finally:
+                    _TURN_FOR.reset(token)
     finally:
         lane.draining = False
         lane.pending = []
@@ -162,6 +189,20 @@ def card_waiting(app: Any, goal_id: Optional[str]) -> bool:
     if not goal_id or confirmation is None:
         return False
     return any(p.get("session_id") == goal_id for p in confirmation.list_pending())
+
+
+def card_in_chat(app: Any, goal: Any) -> bool:
+    """True while an approval card of any request in the request's chat waits."""
+    confirmation = getattr(app, "confirmation", None)
+    goals = getattr(app, "goals", None)
+    if goal is None or confirmation is None or goals is None:
+        return False
+    chat = getattr(goal, "chat_session", None)
+    for item in confirmation.list_pending():
+        owner = goals.get_goal(item["session_id"]) if item.get("session_id") else None
+        if owner is not None and getattr(owner, "chat_session", None) == chat:
+            return True
+    return False
 
 
 def _held(app: Any) -> Dict[str, List[Any]]:

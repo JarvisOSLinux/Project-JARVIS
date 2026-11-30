@@ -583,6 +583,19 @@ class ConfirmationManager:
         """
         return [_summarize(p) for p in self._pending.values()]
 
+    def waiting_for(self, fingerprint: Optional[str]) -> Optional[Dict[str, Any]]:
+        """The summary of a pending confirmation for this batch, if one waits.
+
+        The fingerprint stays out of ``list_pending``: it holds the tasks'
+        parameters, which a guest's phone is not shown.
+        """
+        if not fingerprint:
+            return None
+        for p in self._pending.values():
+            if p.fingerprint == fingerprint:
+                return _summarize(p)
+        return None
+
     def resolve(self, response: Dict[str, Any]) -> Optional[PendingConfirmation]:
         """Process a confirmation response and return the pending data.
 

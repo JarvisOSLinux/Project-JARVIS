@@ -496,6 +496,8 @@ async def _to_turn(
 
     A request whose approval card waits holds its signals until the user
     decides (`turns.hold`), so it cannot plan again and show another card.
+    While a card of another request in the chat waits, plain reminders start
+    no turn.
     """
     if not owning_goal or _ended(owning_goal):
         rest = _results_nobody_waits_for(app, logger, items)
@@ -507,29 +509,43 @@ async def _to_turn(
         for i in items
         if str(i.signal.get("type") or "").upper() == "REMIND" and i.exit_data is None
     ]
+    pids = [i.signal.get("pid") for i in items]
     if len(reminders) == len(items) and turns.busy(app, owning_goal.id):
         logger.info(
-            f"JARVIS: Dropped a REMIND for pid(s) {[i.signal.get('pid') for i in items]}: "
-            f"a turn for goal [{owning_goal.id}] is running, and the next reminder "
-            "carries anything new"
+            f"JARVIS: Dropped a REMIND for pid(s) {pids}: a turn for goal "
+            f"[{owning_goal.id}] is running, and the next reminder carries anything new"
+        )
+        return
+    if len(reminders) == len(items) and turns.card_in_chat(app, owning_goal):
+        logger.info(
+            f"JARVIS: Dropped a REMIND for pid(s) {pids}: an approval card in "
+            "this chat waits for the user"
         )
         return
 
     async def answer(batch: list[_Arrived]) -> None:
+        # A plain reminder is not kept: the next one carries anything new.
+        kept = [
+            i
+            for i in batch
+            if str(i.signal.get("type") or "").upper() != "REMIND"
+            or i.exit_data is not None
+        ]
         if turns.card_waiting(app, owning_goal.id):
-            # A plain reminder is not kept: the next one carries anything new.
-            kept = [
-                i
-                for i in batch
-                if str(i.signal.get("type") or "").upper() != "REMIND"
-                or i.exit_data is not None
-            ]
             turns.hold(app, owning_goal.id, kept)
             logger.info(
                 f"JARVIS: holding {len(kept)} signal(s) of goal [{owning_goal.id}] "
                 "until the user decides on its approval card"
             )
             return
+        if turns.card_in_chat(app, owning_goal):
+            if not kept:
+                logger.info(
+                    f"JARVIS: Dropped a REMIND of goal [{owning_goal.id}]: an "
+                    "approval card in this chat waits for the user"
+                )
+                return
+            batch = kept
         await _answer_signals(app, logger, owning_goal, batch)
 
     await turns.deliver(
