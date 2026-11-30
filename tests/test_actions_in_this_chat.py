@@ -53,6 +53,7 @@ def _block(detail, status="ok", output="", kind="tool", at=None, title=None):
         "output": output,
         "started_at": at - 1,
         "at": at,
+        "servers": [_SHELL],
     }
 
 
@@ -69,10 +70,7 @@ class TestTheBlock:
         )
         assert block.startswith("ACTIONS_IN_THIS_CHAT:")
         entry = _inside(block)
-        assert (
-            "execute_command (jarvis-shell-mcp): yay -S --noconfirm pfetch → ok"
-            in entry
-        )
+        assert f"execute_command ({_SHELL}): yay -S --noconfirm pfetch → ok" in entry
         assert "pfetch-rs-3.1.1-1.1" in entry, "its first line, cut or not"
         assert "==> root: 2039" in entry, "and its last"
         assert "(step 20)" not in entry, "the middle of a long answer is cut"
@@ -298,7 +296,7 @@ class TestAResultTurn:
 
     def test_a_failed_call_is_looked_into_first(self, tmp_path, monkeypatch):
         context, app = _turn(tmp_path, monkeypatch, _exit(4, 500, _NOT_FOUND))
-        assert "FAILED_CALL: execute_command (jarvis-shell-mcp) failed." in context
+        assert f"FAILED_CALL: execute_command ({_SHELL}) failed." in context
         assert "only reads" in context
         assert "ask before you change or remove it" in context, (
             "told only that names differ, the model deleted q3-report-final.pdf "

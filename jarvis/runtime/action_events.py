@@ -64,8 +64,15 @@ def start(
     title: str,
     detail: str = "",
     action_id: Optional[str] = None,
+    servers: Optional[List[str]] = None,
 ) -> str:
-    """Announce an action; returns its id for `update` and `end`."""
+    """Announce an action; returns its id for `update` and `end`.
+
+    `servers` are the full ids of the servers a tool run or a confirmation
+    names. The title shows them short, and the model copied the short one
+    as a server id ("Server not found: jarvis-shell-mcp", 2026-11-30), so
+    the kept block carries the full ones for ACTIONS_IN_THIS_CHAT.
+    """
     action_id = action_id or f"{kind}:{uuid.uuid4().hex[:8]}"
     record = {
         "id": action_id,
@@ -74,7 +81,12 @@ def start(
         "detail": clip(detail, MAX_DETAIL_CHARS),
         "at": time.time(),
     }
-    _open(app)[action_id] = {**record, "session_id": _session_id(app), "output": ""}
+    _open(app)[action_id] = {
+        **record,
+        "session_id": _session_id(app),
+        "output": "",
+        "servers": [s for s in servers or () if isinstance(s, str) and s],
+    }
     _emit(app, {"type": "action", "phase": "start", **record})
     return action_id
 
@@ -128,19 +140,19 @@ def _keep(app: Any, record: Dict[str, Any], status: str, output: str, ended: flo
     blocks = getattr(sessions, "blocks", None)
     if blocks is None or not record.get("session_id"):
         return
-    blocks.append(
-        record["session_id"],
-        {
-            "id": record["id"],
-            "kind": record["kind"],
-            "title": record["title"],
-            "detail": record["detail"],
-            "status": status,
-            "output": clip(output, KEPT_OUTPUT_CHARS),
-            "started_at": record["at"],
-            "at": ended,
-        },
-    )
+    kept = {
+        "id": record["id"],
+        "kind": record["kind"],
+        "title": record["title"],
+        "detail": record["detail"],
+        "status": status,
+        "output": clip(output, KEPT_OUTPUT_CHARS),
+        "started_at": record["at"],
+        "at": ended,
+    }
+    if record.get("servers"):
+        kept["servers"] = record["servers"]
+    blocks.append(record["session_id"], kept)
 
 
 def history(app: Any, session_id: str, limit: int) -> List[Dict[str, Any]]:
@@ -325,6 +337,7 @@ def tools_started(app: Any, pids: list, tasks: list) -> None:
             tool_title(task),
             tool_detail(task.get("params")),
             action_id=f"tool:{pid}",
+            servers=[task.get("server")],
         )
 
 

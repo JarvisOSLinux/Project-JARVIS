@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import secrets
 import time
 from logging import Logger
@@ -49,10 +50,35 @@ def _when(at: Any, today: str) -> str:
     return time.strftime("%Y-%m-%d %H:%M", moment)
 
 
+# A tool's server in an older block's title or confirmation lines, by its
+# short name only: "execute_command (jarvis-shell-mcp)".
+_SHORT_IN_TITLE = re.compile(r"(?<=\w) \([\w.@-]+\)(?=$|, )")
+_SHORT_IN_ASKED = re.compile(r"^(\w+) \([\w.@-]+\): ", re.M)
+
+
+def _full_ids(block: Dict[str, Any], text: str, asked: bool = False) -> str:
+    """`text` with the full id of each server the block names.
+
+    The model sent a call to "jarvis-shell-mcp", copied from a title here
+    (2026-11-30). A block kept before blocks carried `servers` loses the
+    short name instead.
+    """
+    servers = [s for s in block.get("servers") or () if isinstance(s, str) and s]
+    if not servers:
+        text = _SHORT_IN_TITLE.sub("", text)
+        return _SHORT_IN_ASKED.sub(r"\1: ", text) if asked else text
+    for server in dict.fromkeys(servers):
+        short = re.escape(server.rsplit(".", 1)[-1])
+        text = re.sub(rf"(?<![\w.@-]){short}(?![\w.@-])", server, text)
+    return text
+
+
 def _action_entry(block: Dict[str, Any], today: str) -> str:
     when = _when(block.get("at") or block.get("started_at"), today)
-    title = str(block.get("title") or block.get("kind") or "action")
+    title = _full_ids(block, str(block.get("title") or block.get("kind") or "action"))
     detail = str(block.get("detail") or "").strip()
+    if block.get("kind") == "confirm":
+        detail = _full_ids(block, detail, asked=True)
     head = f"- {when} {title}" + (f": {detail}" if detail else "")
     head += f" → {block.get('status') or 'ended'}"
     gist = _answer_gist(block.get("output", ""))

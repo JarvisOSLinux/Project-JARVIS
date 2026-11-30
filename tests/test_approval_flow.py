@@ -1,0 +1,516 @@
+"""An approval card waits for the user, and nothing piles up behind it.
+
+Yakup's test of #358 (session c1aff128, 2026-11-30), "Use yay to remove
+pfetch": the first call went to "jarvis-shell-mcp", a short name the model
+read in the chat's action list, and the user approved a call that could
+only answer "Server not found". A run_job without its required `job` was
+approved and then refused by the server. Each turn planned again while a
+card waited, so one request showed nine cards; approving the stale ones
+half an hour later started the finished request again, and the last one's
+result, with no request left, sent the model off to list the Steam library.
+Three times one command went out as execute_command and run_job together,
+two password popups for one step, and every approved card's desktop
+notification stayed on screen.
+"""
+
+import asyncio
+import logging
+import signal
+
+import pytest
+
+import jarvis.core.confirmation_manager as cm
+from jarvis.core.confirmation_manager import ConfirmationManager
+from jarvis.dispatch.goal_manager import GoalManager
+from jarvis.platform.linux import LinuxPlatform
+from jarvis.runtime import (
+    action_events,
+    dispatch_flow,
+    goal_updates,
+    root_handlers,
+    turns,
+)
+from jarvis.runtime.root_context import actions_in_this_chat
+
+_LOG = logging.getLogger("test")
+_SHELL = "com.github.yakupatahanov.jarvis-shell-mcp"
+
+
+# --- the server a call names ------------------------------------------------
+
+
+class _Output:
+    def __init__(self):
+        self.said = []
+        self.actions = []
+
+    def handle_response(self, response):
+        self.said.append(response["output"])
+
+    def emit_action(self, event):
+        self.actions.append(event)
+
+
+class _Blocks:
+    def __init__(self):
+        self.kept = []
+
+    def append(self, session_id, block):
+        self.kept.append(block)
+
+    def read(self, session_id, limit):
+        return self.kept[-limit:]
+
+
+class _Sessions:
+    current_id = "s1"
+
+    def __init__(self):
+        self.blocks = _Blocks()
+
+    def load_summary(self):
+        return ""
+
+
+@pytest.mark.unit
+class TestFullServerIds:
+    def test_a_tool_block_keeps_the_full_id_for_the_action_list(self):
+        app = type("App", (), {})()
+        app.output_manager, app.sessions = _Output(), _Sessions()
+        task = {"server": _SHELL, "tool": "execute_command", "params": {}}
+        action_events.tools_started(app, [3], [task])
+        action_events.end(app, "tool:3", "failed", "error: target not found")
+        (kept,) = app.sessions.blocks.kept
+        assert kept["title"] == "execute_command (jarvis-shell-mcp)", "the screen"
+        listed = actions_in_this_chat(app.sessions.blocks.kept)
+        assert f"execute_command ({_SHELL})" in listed
+        assert "(jarvis-shell-mcp)" not in listed
+
+    def test_an_older_block_drops_the_short_name(self):
+        listed = actions_in_this_chat(
+            [
+                {
+                    "kind": "confirm",
+                    "title": "Confirm execute_command (jarvis-shell-mcp), "
+                    "run_job (jarvis-shell-mcp)",
+                    "detail": "execute_command (jarvis-shell-mcp): yay -R pfetch\n"
+                    "run_job (jarvis-shell-mcp): yay -R pfetch",
+                    "status": "denied",
+                    "at": 1,
+                }
+            ]
+        )
+        assert "jarvis-shell-mcp" not in listed
+        assert "Confirm execute_command, run_job: execute_command: yay" in listed
+
+
+# --- calls that cannot work are not shown to the user -----------------------
+
+_RUN_JOB_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "command": {"type": "string"},
+        "job": {"type": "string", "description": "A name for the job."},
+    },
+    "required": ["command", "job"],
+}
+
+
+class _Adapter:
+    is_connected = True
+
+    def __init__(self):
+        self.sent = None
+
+    async def list_server_tools(self, server_id):
+        if server_id != _SHELL:
+            return {"error": f"Error: Server not found: {server_id}", "tools": []}
+        return {
+            "tools": [
+                {"name": "execute_command", "inputSchema": {}},
+                {"name": "run_job", "inputSchema": _RUN_JOB_SCHEMA},
+            ]
+        }
+
+    async def get_server_manifest(self, server_id):
+        if server_id != _SHELL:
+            return {}
+        return {
+            "id": _SHELL,
+            "trustStatus": "community",
+            "tools": [
+                {"name": "execute_command", "threat_level": "dangerous"},
+                {"name": "run_job", "threat_level": "dangerous"},
+            ],
+        }
+
+    async def send_tasks(self, tasks, session_id=None):
+        self.sent = tasks
+        return {"output": "ok"}
+
+
+class _Confirmation(ConfirmationManager):
+    def __init__(self):
+        super().__init__()
+        self.asked = None
+
+    async def request_confirmation(self, *args, **kwargs):
+        self.asked = kwargs.get("tasks")
+
+
+@pytest.fixture
+def send(monkeypatch):
+    for cache in ("_THREAT_DECL_BY_SERVER", "_STATEFUL_BY_SERVER", "_ROOT_BY_SERVER"):
+        monkeypatch.setattr(dispatch_flow, cache, {})
+    monkeypatch.setattr(dispatch_flow, "emit_activity", lambda *a, **k: None)
+    monkeypatch.setattr(cm.Config, "CONFIRMATION_MODE", "smart")
+
+    async def installed(logger):
+        return [{"id": _SHELL}, {"id": "com.github.jarvisoslinux.mcp.steam"}]
+
+    monkeypatch.setattr(
+        "jarvis.dispatch.dmcp_registry._local_installed_servers", installed
+    )
+
+    def run(*tasks):
+        app = type("App", (), {})()
+        app.dispatch, app.confirmation = _Adapter(), _Confirmation()
+        result = asyncio.run(dispatch_flow.dispatch_send(app, _LOG, list(tasks)))
+        return app, result
+
+    return run
+
+
+def _shell(tool, server=_SHELL, **params):
+    return {"server": server, "tool": tool, "params": params}
+
+
+@pytest.mark.unit
+class TestRefusedBeforeAsking:
+    def test_a_server_id_dmcp_does_not_know(self, send):
+        app, result = send(
+            _shell("execute_command", "jarvis-shell-mcp", command="yay", args=["-R"])
+        )
+        assert "no installed server has the id 'jarvis-shell-mcp'" in result["error"]
+        assert f"with that name: {_SHELL}" in result["error"]
+        assert app.confirmation.asked is None, "the user was asked about it"
+        assert app.dispatch.sent is None
+
+    def test_an_unknown_name_with_no_near_match_points_to_search(self, send):
+        _, result = send(_shell("execute_command", "pacman-helper", command="ls"))
+        assert "search_tools" in result["error"]
+
+    def test_a_required_parameter_left_out(self, send):
+        app, result = send(_shell("run_job", command="yay -R --noconfirm pfetch"))
+        assert f"{_SHELL}.run_job needs job (A name for the job.)" in result["error"]
+        assert app.confirmation.asked is None
+        assert app.dispatch.sent is None
+
+    def test_a_call_with_everything_still_reaches_the_card(self, send):
+        app, result = send(_shell("run_job", command="yay -R pfetch", job="rm"))
+        assert result.get("awaiting_confirmation") is True
+        assert app.confirmation.asked is not None
+
+    def test_one_command_as_two_shell_tools_runs_once(self, send):
+        app, _ = send(
+            _shell(
+                "execute_command", command="yay", args=["-R", "--noconfirm", "pfetch"]
+            ),
+            _shell("run_job", command="yay -R --noconfirm pfetch", job="remove"),
+        )
+        assert [t["tool"] for t in app.confirmation.asked] == ["execute_command"]
+
+    def test_different_commands_both_run(self, send):
+        app, _ = send(
+            _shell("execute_command", command="yay", args=["-Qs", "pfetch"]),
+            _shell("run_job", command="yay -R --noconfirm pfetch", job="remove"),
+        )
+        assert len(app.confirmation.asked) == 2
+
+
+# --- one waiting card per request ---------------------------------------------
+
+
+class _App:
+    def __init__(self, goals):
+        self.goals = goals
+        self.llm = object()
+        self.sessions = _Sessions()
+        self.output_manager = _Output()
+        self.confirmation = ConfirmationManager()
+        self.acted = []
+
+    async def _act_on_root_response(self, response):
+        self.acted.append(response)
+
+
+class _Model:
+    def __init__(self):
+        self.contexts = []
+        self.gate = asyncio.Event()
+        self.gate.set()
+        self.started = asyncio.Event()
+
+    async def ask(self, app, logger, context, skip_if=None, **kwargs):
+        if skip_if is not None and skip_if():
+            return None
+        self.contexts.append(context)
+        self.started.set()
+        await self.gate.wait()
+        return {"action": "respond", "output": "ok"}
+
+
+@pytest.fixture
+def flow(tmp_path, monkeypatch):
+    goals = GoalManager(archive_dir=str(tmp_path))
+    model = _Model()
+    monkeypatch.setattr(root_handlers, "ask_llm", model.ask)
+    monkeypatch.setattr(root_handlers, "emit_activity", lambda *a, **k: None)
+    monkeypatch.setattr(root_handlers, "build_root_context", lambda *a, **k: "ROOT")
+    saved = []
+    monkeypatch.setattr(
+        root_handlers, "persist_assistant_turn", lambda app, text: saved.append(text)
+    )
+    monkeypatch.setattr(turns, "COALESCE_SECONDS", 0.05)
+    resumed = []
+
+    async def resume(app, logger, pending):
+        resumed.append(pending.request_id)
+
+    monkeypatch.setattr(root_handlers, "_resume_after_confirmation", resume)
+    app = _App(goals)
+    app.saved, app.resumed = saved, resumed
+    return app, goals, model
+
+
+async def _card(app, goal_id, request_id="c1"):
+    task = _shell("execute_command", command="yay", args=["-R", "pfetch"])
+    await app.confirmation.request_confirmation(
+        request_id=request_id,
+        tasks=[task],
+        tools_needing_confirmation=[
+            {"tool_name": f"{_SHELL}.execute_command", "task": task, "params": {}}
+        ],
+        approved_tasks=[],
+        denied_tools=[],
+        notification_silent=True,
+        timeout=0,
+        session_id=goal_id,
+    )
+    action_events.start(
+        app, "confirm", "Confirm execute_command", action_id=f"confirm:{request_id}"
+    )
+
+
+def _exit(pid, out="200 done"):
+    return {"type": "EXIT", "pid": pid, "data": out, "timestamp": f"e{pid}"}
+
+
+def _signal(app, sig):
+    return root_handlers.on_dispatch_signal(app, _LOG, dict(sig))
+
+
+@pytest.mark.unit
+class TestOneCardAtATime:
+    def test_a_result_waits_while_the_requests_card_waits(self, flow):
+        app, goals, model = flow
+        goal = goals.add_goal("Use yay to remove pfetch", chat_session="s1")
+        goals.link_tasks(goal.id, [3, 4])
+
+        async def run():
+            await _card(app, goal.id)
+            await _signal(app, _exit(3, "500 error: target not found: pfetch"))
+            assert model.contexts == [], "no turn, so no second card"
+            await root_handlers.on_confirmation_response(
+                app, _LOG, {"id": "c1", "approved": True}
+            )
+
+        asyncio.run(run())
+        assert app.resumed == ["c1"]
+        (context,) = model.contexts
+        assert "target not found: pfetch" in context, "answered once decided"
+
+    def test_a_result_already_queued_is_held_once_a_card_appears(self, flow):
+        """04:19:09: pid 4's turn showed a card, then pid 3's queued turn showed another."""
+        app, goals, model = flow
+        goal = goals.add_goal("Use yay to remove pfetch", chat_session="s1")
+        goals.link_tasks(goal.id, [3, 4])
+
+        async def run():
+            model.gate.clear()
+            first = asyncio.create_task(_signal(app, _exit(4, "500 Invalid job name")))
+            await asyncio.wait_for(model.started.wait(), 5)
+            second = asyncio.create_task(_signal(app, _exit(3, "500 not found")))
+            await asyncio.sleep(0.1)
+            await _card(app, goal.id)
+            model.gate.set()
+            await asyncio.wait_for(asyncio.gather(first, second), 5)
+
+        asyncio.run(run())
+        assert len(model.contexts) == 1
+        held = turns.take_held(app, goal.id)
+        assert [i.signal["pid"] for i in held] == [3]
+
+    def test_a_plain_reminder_is_not_kept(self, flow):
+        app, goals, model = flow
+        goal = goals.add_goal("update", chat_session="s1")
+        goals.link_tasks(goal.id, [5])
+
+        async def run():
+            await _card(app, goal.id)
+            await _signal(
+                app, {"type": "REMIND", "pid": 5, "data": "Running", "timestamp": "r"}
+            )
+
+        asyncio.run(run())
+        assert turns.take_held(app, goal.id) == []
+        assert model.contexts == []
+
+    def test_a_request_that_ends_closes_its_card(self, flow):
+        app, goals, _ = flow
+        goal = goals.add_goal("Use yay to remove pfetch", chat_session="s1")
+
+        async def run():
+            await _card(app, goal.id)
+            turns.hold(app, goal.id, ["a held result"])
+            goal_updates.apply_goal_updates(
+                app, [{"id": goal.id, "status": "failed", "result": "not installed"}]
+            )
+
+        asyncio.run(run())
+        assert app.confirmation.list_pending() == []
+        assert turns.take_held(app, goal.id) == []
+        (ended,) = [a for a in app.output_manager.actions if a["phase"] == "end"]
+        assert ended["id"] == "confirm:c1" and ended["status"] == "stopped"
+
+    def test_a_dispatch_reply_does_not_end_its_own_request(self, flow):
+        app, goals, _ = flow
+        older = goals.add_goal("check the weather", chat_session="s1")
+        sending = goals.add_goal("run uname", chat_session="s1")
+        kept = goal_updates.open_while_sending(
+            app,
+            [
+                {"id": sending.id, "status": "completed"},
+                {"id": older.id, "status": "completed"},
+                {"id": sending.id, "status": "active", "pids": [1]},
+            ],
+        )
+        assert {"id": sending.id, "status": "completed"} not in kept
+        assert {"id": older.id, "status": "completed"} in kept, "another may end"
+        assert {"id": sending.id, "status": "active", "pids": [1]} in kept
+
+
+# --- a result no request waits for --------------------------------------------
+
+
+@pytest.mark.unit
+class TestNoRequestLeft:
+    def test_a_sent_task_with_no_request_gets_one_line(self, flow):
+        app, _, model = flow
+        app._pid_tools = {12: (_SHELL, "execute_command")}
+        app.sessions.blocks.kept.append(
+            {
+                "id": "tool:12",
+                "title": "execute_command (jarvis-shell-mcp)",
+                "detail": "yay -R --noconfirm pfetch-rs",
+            }
+        )
+        asyncio.run(_signal(app, _exit(12, "500 error: target not found")))
+        assert model.contexts == [], "04:54: the model listed the Steam library"
+        (said,) = app.output_manager.said
+        assert said == (
+            "execute_command (jarvis-shell-mcp): yay -R --noconfirm pfetch-rs "
+            "failed after its request had ended."
+        )
+        assert app.saved == [said]
+        assert 12 not in app._pid_tools
+
+    def test_a_task_of_a_finished_request_gets_one_line(self, flow):
+        app, goals, model = flow
+        goal = goals.add_goal("Use yay to remove pfetch", chat_session="s1")
+        goals.link_tasks(goal.id, [8])
+        goals.fail_goal(goal.id, "pfetch not installed")
+        app._pid_tools = {8: (_SHELL, "execute_command")}
+        asyncio.run(_signal(app, _exit(8)))
+        assert model.contexts == []
+        assert app.output_manager.said[0].endswith(
+            "finished after its request had ended."
+        )
+
+    def test_a_timer_with_no_request_still_gets_a_turn(self, flow):
+        app, _, model = flow
+        app._pid_tools = {}
+        asyncio.run(_signal(app, _exit(30, "200 timer fired")))
+        assert len(model.contexts) == 1
+
+
+# --- the desktop notification -------------------------------------------------
+
+
+@pytest.mark.unit
+def test_deciding_elsewhere_closes_the_desktop_notification(monkeypatch):
+    manager = ConfirmationManager()
+    manager._has_desktop_notifications = lambda: True
+    shown = asyncio.Event()
+
+    async def notify(request_id, tool_lines, timeout):
+        shown.set()
+        await asyncio.sleep(60)
+
+    manager._notify_desktop = notify
+
+    async def run():
+        task = _shell("execute_command", command="ls")
+        await manager.request_confirmation(
+            request_id="c1",
+            tasks=[task],
+            tools_needing_confirmation=[{"tool_name": "x", "task": task, "params": {}}],
+            approved_tasks=[],
+            denied_tools=[],
+            timeout=0,
+        )
+        await asyncio.wait_for(shown.wait(), 5)
+        toast = manager._desktop_tasks["c1"]
+        manager.resolve({"id": "c1", "approved": True})
+        await asyncio.sleep(0)
+        return toast
+
+    toast = asyncio.run(run())
+    assert toast.cancelled()
+
+
+@pytest.mark.unit
+def test_a_cancelled_notify_send_is_interrupted_so_it_closes(monkeypatch):
+    signals = []
+
+    class _Proc:
+        returncode = None
+
+        async def communicate(self):
+            await asyncio.sleep(60)
+
+        def send_signal(self, sig):
+            signals.append(sig)
+
+        async def wait(self):
+            return 0
+
+        def kill(self):
+            signals.append("kill")
+
+    async def spawn(*args, **kwargs):
+        return _Proc()
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+
+    async def run():
+        task = asyncio.create_task(
+            LinuxPlatform.send_desktop_notification(None, "t", "b", 0)
+        )
+        await asyncio.sleep(0.05)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(run())
+    assert signals == [signal.SIGINT], "a kill would leave it on screen"

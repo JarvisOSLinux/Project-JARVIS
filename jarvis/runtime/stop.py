@@ -30,6 +30,7 @@ from logging import Logger
 from typing import Any, Dict, List, Optional
 
 from . import action_events
+from . import turns as turns_
 from .output_hooks import persist_assistant_turn
 
 # Killing one of these mid-transaction can leave the system unbootable.
@@ -175,23 +176,7 @@ async def stop_session(app: Any, logger: Logger, *, kill: bool = False) -> str:
     for turn in turns:
         turn.cancel()
 
-    denied = 0
-    confirmation = getattr(app, "confirmation", None)
-    for item in confirmation.list_pending() if confirmation is not None else []:
-        if item.get("session_id") in goal_ids:
-            confirmation.resolve({"id": item["id"], "approved": False})
-            action_events.end(app, f"confirm:{item['id']}", "denied", "Stopped.")
-            denied += 1
-    if denied and getattr(app, "_gui_clients", None):
-        from .io import broadcast_to_gui_clients, enrich_pending_with_goals
-
-        await broadcast_to_gui_clients(
-            app,
-            {
-                "type": "confirmation_list",
-                "confirmations": enrich_pending_with_goals(app),
-            },
-        )
+    denied = turns_.close_cards(app, goal_ids, "denied", "Stopped.")
 
     timers = [g.timer_pid for g in goals if g.timer_pid]
     dispatch = getattr(app, "dispatch", None)

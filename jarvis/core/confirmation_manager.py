@@ -346,6 +346,9 @@ class ConfirmationManager:
         self._inject_confirmation: Optional[Callable[[Dict[str, Any]], None]] = None
         # Timeout tasks keyed by request id (so we can cancel on response).
         self._timeout_tasks: Dict[str, asyncio.Task] = {}
+        # The desktop notification asking about each request, closed when the
+        # request is decided on another channel.
+        self._desktop_tasks: Dict[str, asyncio.Task] = {}
         # TUI callback — async callable that pushes ConfirmModal and returns bool.
         self._tui_callback: Optional[Callable[[str, List[str]], Any]] = None
         self._restore()
@@ -610,6 +613,9 @@ class ConfirmationManager:
         timeout_task = self._timeout_tasks.pop(req_id, None)
         if timeout_task and not timeout_task.done():
             timeout_task.cancel()
+        toast = self._desktop_tasks.pop(req_id, None)
+        if toast is not None and not toast.done():
+            toast.cancel()
 
         approved_indices = response.get("approved_indices")
         if approved_indices is not None:
@@ -697,7 +703,17 @@ class ConfirmationManager:
 
         # 2. Desktop notification (unless silent).
         if not notification_silent and self._has_desktop_notifications():
-            asyncio.create_task(self._notify_desktop(request_id, tool_lines, timeout))
+            toast = asyncio.create_task(
+                self._notify_desktop(request_id, tool_lines, timeout)
+            )
+            self._desktop_tasks[request_id] = toast
+            toast.add_done_callback(
+                lambda done: (
+                    self._desktop_tasks.pop(request_id, None)
+                    if self._desktop_tasks.get(request_id) is done
+                    else None
+                )
+            )
             return
 
         # 3. A socket client answers it; no terminal prompt besides.

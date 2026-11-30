@@ -4,8 +4,18 @@ from __future__ import annotations
 
 from typing import Any
 
+from . import turns
+
+# What a waiting card of a request that has ended reads as.
+ENDED_CARD = "Not asked any more: its request had ended."
+
 
 def apply_goal_updates(app: Any, updates: Any) -> None:
+    """Apply the model's goal updates; a request that ends closes its waiting cards.
+
+    A card left waiting outlived its request: approved half an hour later,
+    it started the request again (2026-11-30).
+    """
     for update in updates:
         goal_id = update.get("id")
         status = update.get("status")
@@ -14,7 +24,33 @@ def apply_goal_updates(app: Any, updates: Any) -> None:
 
         if status == "completed":
             app.goals.complete_goal(goal_id, update.get("result"))
+            turns.close_cards(app, [goal_id], "stopped", ENDED_CARD)
         elif status == "failed":
             app.goals.fail_goal(goal_id, update.get("result"))
+            turns.close_cards(app, [goal_id], "stopped", ENDED_CARD)
         elif status == "active":
             app.goals.link_tasks(goal_id, update.get("pids", []))
+
+
+def open_while_sending(app: Any, updates: Any) -> list:
+    """A dispatch's goal updates, without one that ends the request it is sent for.
+
+    The model completed its request in the same reply that dispatched for
+    it, so the tasks went out with no request (session None): dispatch
+    paired the new block with an old task's PID (#356), and the result had
+    no request to answer. The request ends in a later turn, once the
+    results are in.
+    """
+    active = app.goals.get_active_goals()
+    sending = active[-1].id if active else None
+    if not isinstance(updates, list):
+        return []
+    return [
+        u
+        for u in updates
+        if not (
+            isinstance(u, dict)
+            and u.get("id") == sending
+            and u.get("status") in ("completed", "failed")
+        )
+    ]

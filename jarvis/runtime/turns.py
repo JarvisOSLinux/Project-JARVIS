@@ -19,7 +19,13 @@ progressing…"). A request now has one lane:
   the request shows finished tasks' output) is not answered again when its
   own signal's turn comes. In the app, "The system update has completed
   successfully!" came twice: the status check read pacman's result while
-  its EXIT waited for the turn, and the EXIT's turn said it again.
+  its EXIT waited for the turn, and the EXIT's turn said it again;
+- while an approval card of the request waits for the user, its results
+  wait too (`hold`), and are answered once the user decides. Each turn in
+  between had planned again, so one request showed nine cards, and
+  approving the stale ones ran steps the model had moved past, a password
+  popup each (2026-11-30). A request that ends closes its waiting cards
+  (`close_cards`), so approving one later cannot start it again.
 """
 
 from __future__ import annotations
@@ -145,3 +151,65 @@ async def deliver(
         lane.draining = False
         lane.pending = []
         _release(app, goal_id, lane)
+
+
+# --- a request waiting on the user's approval ---------------------------------
+
+
+def card_waiting(app: Any, goal_id: Optional[str]) -> bool:
+    """True while an approval card of the request waits for the user."""
+    confirmation = getattr(app, "confirmation", None)
+    if not goal_id or confirmation is None:
+        return False
+    return any(p.get("session_id") == goal_id for p in confirmation.list_pending())
+
+
+def _held(app: Any) -> Dict[str, List[Any]]:
+    held = getattr(app, "_held_for_card", None)
+    if held is None:
+        held = app._held_for_card = {}
+    return held
+
+
+def hold(app: Any, goal_id: str, items: List[Any]) -> None:
+    """Keep the request's results until the user decides on its card."""
+    if items:
+        _held(app).setdefault(goal_id, []).extend(items)
+
+
+def take_held(app: Any, goal_id: Optional[str]) -> List[Any]:
+    """The request's held results, which are then no longer held."""
+    return _held(app).pop(goal_id, []) if goal_id else []
+
+
+def close_cards(app: Any, goal_ids: Any, status: str, why: str) -> int:
+    """Close the requests' waiting cards without a model turn; how many closed.
+
+    What the cards' requests held goes too: those requests have ended.
+    """
+    from . import action_events
+
+    goal_ids = {g for g in goal_ids or () if g}
+    confirmation = getattr(app, "confirmation", None)
+    closed = 0
+    for item in confirmation.list_pending() if confirmation is not None else []:
+        if item.get("session_id") in goal_ids:
+            confirmation.resolve({"id": item["id"], "approved": False})
+            action_events.end(app, f"confirm:{item['id']}", status, why)
+            closed += 1
+    for goal_id in goal_ids:
+        take_held(app, goal_id)
+    if closed and getattr(app, "_gui_clients", None):
+        from .io import broadcast_to_gui_clients, enrich_pending_with_goals
+
+        message = {
+            "type": "confirmation_list",
+            "confirmations": enrich_pending_with_goals(app),
+        }
+        try:
+            asyncio.get_running_loop().create_task(
+                broadcast_to_gui_clients(app, message)
+            )
+        except RuntimeError:
+            pass
+    return closed
