@@ -13,7 +13,8 @@ from typing import Any, Optional
 from ..config import Config
 from ..core.command_parser import VALID_ACTIONS
 from ..core.threat_level import ThreatLevel, classify
-from . import action_events
+from . import action_events, turns
+from .goal_updates import ENDED_CARD
 from .llm_bridge import ask_llm
 from .output_hooks import emit_activity, persist_assistant_turn
 from .root_context import build_root_context, compact_payload_for_llm
@@ -142,6 +143,7 @@ def _short_circuit_repeat(
     app.goals.fail_goal(
         goal_id, reason=f"dispatch repeat guard: {label} made no progress"
     )
+    turns.close_cards(app, [goal_id], "stopped", ENDED_CARD)
     app.goals.dismiss_failed()
     # Mirror the ROOT respond tail (root_actions.py): when history reset is on,
     # a normal respond clears the LLM conversation, so the guard's respond must
@@ -473,6 +475,7 @@ async def dispatch_send(
             else "\n".join(f"{action_events.tool_title(t)}: {d}" for t, d in asked)
         ),
         action_id=f"confirm:{request_id}",
+        servers=[task.get("server") for task, _ in asked],
     )
     emit_activity(
         app,
@@ -514,24 +517,100 @@ def _unknown_tool(task: dict[str, Any], listed: Optional[list[str]]) -> str:
     )
 
 
+async def _no_such_server(app: Any, logger: Logger, server: Any) -> str:
+    """The refusal for a call to a server id dmcp does not know.
+
+    The model sent "jarvis-shell-mcp", a short name it read in a block's
+    title, and the user was asked to approve a call that could only answer
+    "Server not found" (2026-11-30). Installed servers whose id ends with,
+    or contains, what was sent are named.
+    """
+    from ..dispatch.dmcp_registry import _local_installed_servers
+
+    sent = str(server or "")
+    installed = [s.get("id", "") for s in await _local_installed_servers(logger)]
+    near = [
+        i for i in installed if i and sent and (i.endswith("." + sent) or sent in i)
+    ]
+    hint = (
+        f" The installed server{'s' if len(near) > 1 else ''} with that name: "
+        f"{', '.join(near)}. Send the call again with the full id."
+        if near
+        else " Find the server with search_tools and use the id it gives."
+    )
+    return (
+        f"Dispatch refused: no installed server has the id '{sent}', so nothing "
+        f"in this batch was sent.{hint}"
+    )
+
+
+def _missing_params(task: dict[str, Any], meta: dict[str, Any]) -> str:
+    """The refusal for a call without a parameter its tool requires, or "".
+
+    run_job went to the user for approval without its `job` name, and the
+    server answered "Invalid job name None" only after they approved it
+    (2026-11-30). The tool's own schema says what it needs.
+    """
+    schema = meta.get("inputSchema")
+    if not isinstance(schema, dict) or not isinstance(schema.get("required"), list):
+        return ""
+    params = task.get("params") if isinstance(task.get("params"), dict) else {}
+    missing = [k for k in schema["required"] if params.get(k) is None]
+    if not missing:
+        return ""
+    props = (
+        schema.get("properties") if isinstance(schema.get("properties"), dict) else {}
+    )
+    named = []
+    for key in missing:
+        about = props.get(key) if isinstance(props.get(key), dict) else {}
+        text = " ".join(str(about.get("description") or "").split())
+        named.append(f"{key} ({text[:160]})" if text else str(key))
+    return (
+        f"Dispatch refused: {task.get('server', '?')}.{task.get('tool', '?')} "
+        f"needs {', '.join(named)} in \"params\", and the call did not give "
+        f"{'it' if len(missing) == 1 else 'them'}. Nothing in this batch was "
+        "sent. Send it again with every required parameter."
+    )
+
+
 async def _refuse_forbidden(
     app: Any, logger: Logger, tasks: list[dict[str, Any]]
 ) -> tuple[str, list[dict[str, Any]]]:
-    """The refusal for a batch with an unknown or FORBIDDEN tool, or "", and the metadata.
+    """The refusal for a batch that cannot run, or "", and the metadata.
 
     Every task is checked before any is sent, so the whole batch is refused,
-    not part of it.
+    not part of it: a server that is not installed, a tool it does not
+    list, a required parameter left out, or a FORBIDDEN tool. Each would
+    otherwise reach the user as an approval card for a call that cannot work.
     """
     metas: list[dict[str, Any]] = []
     for task in tasks:
         tool_meta = await get_tool_metadata(app, logger, task)
+        missing_server = tool_meta.pop("server_missing", False)
         unknown = _unknown_tool(task, tool_meta.pop("server_tools", None))
         metas.append(tool_meta)
+        if missing_server:
+            logger.warning(
+                f"JARVIS: Dispatch refused, no such server: {task.get('server')}"
+            )
+            emit_activity(
+                app, f"Refused: no server {task.get('server')}", kind="dispatch"
+            )
+            return await _no_such_server(app, logger, task.get("server")), metas
         if unknown:
             named = f"{task.get('server', '?')}.{task.get('tool', '?')}"
             logger.warning(f"JARVIS: Dispatch refused, no such tool: {named}")
             emit_activity(app, f"Refused: no tool {named}", kind="dispatch")
             return unknown, metas
+        lacking = _missing_params(task, tool_meta)
+        if lacking:
+            named = f"{task.get('server', '?')}.{task.get('tool', '?')}"
+            logger.warning(f"JARVIS: Dispatch refused, parameters missing: {named}")
+            emit_activity(
+                app, f"Sent back: {named} is missing parameters", kind="dispatch"
+            )
+            return lacking, metas
         if (
             classify(task.get("tool"), tool_meta, task.get("params"))
             >= ThreatLevel.FORBIDDEN
@@ -671,6 +750,10 @@ async def get_tool_metadata(
                     meta = dict(tool)
             if tools.get("error"):
                 listed = []
+                # dmcp's own words for an id it does not know; "not
+                # installed" alone can be a server's runtime that is missing.
+                if "server not found" in str(tools["error"]).lower():
+                    meta["server_missing"] = True
     except Exception as e:
         logger.debug(f"Could not fetch metadata for {server_id}.{tool_name}: {e}")
     if listed:
@@ -1014,6 +1097,40 @@ def _drop_elevator(task: dict) -> None:
         params[key] = _ELEVATOR_PREFIX.sub("", params[key], count=1)
 
 
+def _command_words(task: dict) -> tuple:
+    """The words of the command an execute_command or run_job task runs."""
+    params = task.get("params") if isinstance(task.get("params"), dict) else {}
+    command = params.get("command")
+    if not isinstance(command, str) or not command.strip():
+        return ()
+    if task.get("tool") == "execute_command":
+        return tuple([command] + [str(a) for a in params.get("args") or []])
+    try:
+        return tuple(shlex.split(command))
+    except ValueError:
+        return (command,)
+
+
+def _one_run_per_command(tasks: list) -> None:
+    """Keep the first of the batch's calls that run the same command on a server.
+
+    The model sent `yay -R --noconfirm pfetch` as an execute_command and a
+    run_job in one batch, three times: each ran, and each asked for the
+    sudo password (2026-11-30).
+    """
+    seen: set = set()
+    kept: list = []
+    for task in tasks:
+        if task.get("tool") in ("execute_command", "run_job"):
+            words = _command_words(task)
+            key = (task.get("server"), words)
+            if words and key in seen:
+                continue
+            seen.add(key)
+        kept.append(task)
+    tasks[:] = kept
+
+
 def _root_label(task: dict) -> str:
     params = task.get("params") or {}
     if task.get("tool") == "execute_command":
@@ -1104,8 +1221,8 @@ async def _guard_shell_tasks(app: Any, logger: Logger, tasks: list, seen: dict) 
     in `cli.main`.
 
     Then, in order: a sudo in front of a root server's command goes, identical root
-    calls merge (`pacman -Syu` and `sudo pacman -Syu` were sent together),
-    package transactions become jobs (after the merge, since a job gets a
+    calls merge (`pacman -Syu` and `sudo pacman -Syu` were sent together), one
+    command sent as two shell tools runs once, package transactions become jobs (after the merge, since a job gets a
     fresh name), and then more than one root call is refused. Each call to a
     root server raises its own polkit password prompt, and polkit refuses a
     second while one is open ("Not authorized … This incident has been
@@ -1143,6 +1260,7 @@ async def _guard_shell_tasks(app: Any, logger: Logger, tasks: list, seen: dict) 
             seen.add(key)
         kept.append(task)
     tasks[:] = kept
+    _one_run_per_command(tasks)
     _package_jobs(tasks)
     root = [t for t in tasks if any(t is r for r in root)]
     if len(root) < 2:

@@ -19,7 +19,7 @@ from .io import (
     set_gui_state,
 )
 from .llm_bridge import ask_llm
-from .output_hooks import emit_activity
+from .output_hooks import emit_activity, persist_assistant_turn
 from .root_context import (
     build_root_context,
     chat_actions,
@@ -243,7 +243,7 @@ def _failed_calls(app: Any, outcomes: list[dict[str, Any]]) -> list[str]:
         server_tool = known.get(pid)
         if server_tool:
             server, tool = server_tool
-            calls.append(f"{tool} ({action_events.short_server(server)})")
+            calls.append(f"{tool} ({server})")
         else:
             calls.append(f"Task {pid}")
     return calls
@@ -430,12 +430,77 @@ def _others_running(app: Any, goal: Any, items: list[_Arrived]) -> bool:
     )
 
 
+_ENDS = ("EXIT", "KILL", "TIMEOUT")
+_ENDED_AS = {"ok": "finished", "stopped": "was stopped", "exited": "ended"}
+
+
+def _ended(goal: Any) -> bool:
+    from ..dispatch.goal_manager import GoalStatus
+
+    return getattr(goal, "status", None) in (GoalStatus.COMPLETED, GoalStatus.FAILED)
+
+
+def _task_title(app: Any, pid: Any) -> str:
+    """How an ended task reads to the user: its kept block's title and command."""
+    sessions = getattr(app, "sessions", None)
+    blocks = getattr(sessions, "blocks", None)
+    session_id = getattr(sessions, "current_id", None)
+    kept = (
+        blocks.read(session_id, 40)
+        if blocks is not None and isinstance(session_id, str) and session_id
+        else []
+    )
+    for block in reversed(kept if isinstance(kept, list) else []):
+        if isinstance(block, dict) and block.get("id") == f"tool:{pid}":
+            detail = " ".join(str(block.get("detail") or "").split())
+            if len(detail) > 60:
+                detail = detail[:59] + "…"
+            return str(block.get("title") or "") + (f": {detail}" if detail else "")
+    return stop._title(app, pid)
+
+
+def _results_nobody_waits_for(
+    app: Any, logger: Logger, items: list[_Arrived]
+) -> list[_Arrived]:
+    """Tell the user in one line of each task JARVIS sent whose request has ended.
+
+    An approval card for `yay -R pfetch-rs` was approved after its request
+    had ended; its result started a turn with no request to answer, and the
+    model went and listed the user's Steam library (2026-11-30). Such a
+    result now only reaches the screen, like a task a stop left running.
+    A reminder from one goes nowhere. Returns the signals of tasks JARVIS
+    did not send (a deferred request's timer), which still get a turn.
+    """
+    sent = getattr(app, "_pid_tools", None) or {}
+    rest = []
+    for item in items:
+        pid = item.signal.get("pid")
+        if pid not in sent:
+            rest.append(item)
+            continue
+        if str(item.outcome.get("type") or "").upper() not in _ENDS:
+            continue
+        sent.pop(pid, None)
+        word = _ENDED_AS.get(action_events.outcome(item.outcome)[0], "failed")
+        text = f"{_task_title(app, pid)} {word} after its request had ended."
+        logger.info(f"JARVIS: pid {pid} ended with no request waiting: {text}")
+        app.output_manager.handle_response({"output": text})
+        persist_assistant_turn(app, text)
+    return rest
+
+
 async def _to_turn(
     app: Any, logger: Logger, owning_goal: Any, items: list[_Arrived]
 ) -> None:
-    """Answer signals in their request's lane (#284), or now when no request owns them."""
-    if not owning_goal:
-        await _answer_signals(app, logger, None, items)
+    """Answer signals in their request's lane (#284), or now when no request owns them.
+
+    A request whose approval card waits holds its signals until the user
+    decides (`turns.hold`), so it cannot plan again and show another card.
+    """
+    if not owning_goal or _ended(owning_goal):
+        rest = _results_nobody_waits_for(app, logger, items)
+        if rest and not owning_goal:
+            await _answer_signals(app, logger, None, rest)
         return
     reminders = [
         i
@@ -451,6 +516,20 @@ async def _to_turn(
         return
 
     async def answer(batch: list[_Arrived]) -> None:
+        if turns.card_waiting(app, owning_goal.id):
+            # A plain reminder is not kept: the next one carries anything new.
+            kept = [
+                i
+                for i in batch
+                if str(i.signal.get("type") or "").upper() != "REMIND"
+                or i.exit_data is not None
+            ]
+            turns.hold(app, owning_goal.id, kept)
+            logger.info(
+                f"JARVIS: holding {len(kept)} signal(s) of goal [{owning_goal.id}] "
+                "until the user decides on its approval card"
+            )
+            return
         await _answer_signals(app, logger, owning_goal, batch)
 
     await turns.deliver(
@@ -673,6 +752,10 @@ async def on_confirmation_response(
     stop.claim_turn(app, pending.session_id)
     async with turns.turn(app, pending.session_id):
         await _resume_after_confirmation(app, logger, pending)
+    held = turns.take_held(app, pending.session_id)
+    if held:
+        goal = app.goals.get_goal(pending.session_id)
+        await _to_turn(app, logger, goal, held)
 
 
 def _confirm_outcome(pending: Any) -> tuple[str, str]:
@@ -783,7 +866,8 @@ async def _resume_after_confirmation(app: Any, logger: Logger, pending: Any) -> 
                     # a missing goal, so say so once and carry on (#224).
                     logger.info(
                         "Confirmation %s resumed without goal %s "
-                        "(archived across a restart); dispatched unlinked",
+                        "(dismissed, or archived across a restart); "
+                        "dispatched unlinked",
                         pending.request_id,
                         pending.session_id,
                     )

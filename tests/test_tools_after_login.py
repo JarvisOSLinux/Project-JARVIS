@@ -13,6 +13,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 
+from jarvis.dispatch.goal_manager import GoalManager
 from jarvis.runtime import dispatch_flow, llm_bridge, root_handlers
 
 SERVER = "com.example.mcp.notion"
@@ -88,14 +89,16 @@ class TestToolsAfterLogin:
 
 
 @pytest.mark.unit
-def test_the_model_sees_the_tools_on_the_login_exit():
+def test_the_model_sees_the_tools_on_the_login_exit(tmp_path):
     app = _app()
     app._pid_tools = {7: (SERVER, "login")}
     app.llm = Mock(mode="root", ask=Mock(return_value={"action": "respond"}))
     app.llm_lock = asyncio.Lock()
-    app.goals = SimpleNamespace(
-        update_from_signal=Mock(), find_goal_by_task_pid=Mock(return_value=None)
-    )
+    # A result with no request behind it gets one line and no turn (2026-11-30).
+    app.goals = GoalManager(archive_dir=str(tmp_path))
+    app.sessions = SimpleNamespace(current_id="s1", load_summary=lambda: "")
+    goal = app.goals.add_goal("sign me in to Notion", chat_session="s1")
+    app.goals.link_tasks(goal.id, [7])
     app._act_on_root_response = AsyncMock()
 
     with (

@@ -15,7 +15,7 @@ from ..core.setup_queue import (
 )
 from ..core.skill_store import delete_skill, save_skill
 from . import action_events
-from .goal_updates import apply_goal_updates
+from .goal_updates import apply_goal_updates, open_while_sending
 from .llm_bridge import ask_llm
 from .output_hooks import emit_activity, get_embeddings, persist_assistant_turn
 from .password_wait import awaiting_password, popup_notes, waiting_note
@@ -206,7 +206,10 @@ async def _handle_install_server(
     server_id = parsed["server_id"]
     emit_activity(app, f"Installing {server_id}…", kind="dispatch")
     action = action_events.start(
-        app, "install", f"Install {action_events.short_server(server_id)}"
+        app,
+        "install",
+        f"Install {action_events.short_server(server_id)}",
+        servers=[server_id],
     )
 
     # Step 1: bare install (no setup script yet)
@@ -259,7 +262,10 @@ async def finish_install(
     finished later) the setup gets a block of its own.
     """
     action = action or action_events.start(
-        app, "install", f"Set up {action_events.short_server(server_id)}"
+        app,
+        "install",
+        f"Set up {action_events.short_server(server_id)}",
+        servers=[server_id],
     )
     if run_setup:
         # The script receives MCP_CONFIG_* env vars from manifest.config.
@@ -495,7 +501,10 @@ async def _handle_update_server(
     server_id = parsed["server_id"]
     emit_activity(app, f"Updating {server_id}…", kind="dispatch")
     action = action_events.start(
-        app, "install", f"Update {action_events.short_server(server_id)}"
+        app,
+        "install",
+        f"Update {action_events.short_server(server_id)}",
+        servers=[server_id],
     )
 
     result = await app.dispatch.update_server(server_id)
@@ -530,7 +539,10 @@ async def _handle_uninstall_server(
     server_id = parsed["server_id"]
     emit_activity(app, f"Uninstalling {server_id}…", kind="dispatch")
     action = action_events.start(
-        app, "install", f"Uninstall {action_events.short_server(server_id)}"
+        app,
+        "install",
+        f"Uninstall {action_events.short_server(server_id)}",
+        servers=[server_id],
     )
 
     result = await app.dispatch.uninstall_server(server_id)
@@ -595,7 +607,10 @@ async def _handle_configure_server(
     server_id = parsed["server_id"]
     emit_activity(app, f"Configuring {server_id}…", kind="dispatch")
     action = action_events.start(
-        app, "install", f"Configure {action_events.short_server(server_id)}"
+        app,
+        "install",
+        f"Configure {action_events.short_server(server_id)}",
+        servers=[server_id],
     )
 
     manifest = await app.dispatch.get_server_manifest(server_id)
@@ -1009,7 +1024,9 @@ async def act_on_root_response(
     # For respond, defer goal_updates until we confirm the output is non-empty.
     # Applying them on an empty respond dismisses goals before the user sees anything,
     # leaving subsequent retries with no context.
-    if action != "respond":
+    if action == "dispatch":
+        apply_goal_updates(app, open_while_sending(app, parsed.get("goal_updates")))
+    elif action != "respond":
         apply_goal_updates(app, parsed.get("goal_updates", []))
 
     if action == "search_tools":

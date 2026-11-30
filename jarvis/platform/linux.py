@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import os
 import shutil
+import signal
 import socket
 import stat
 import struct
@@ -212,7 +213,21 @@ class LinuxPlatform(BasePlatform):
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
-        stdout, _ = await proc.communicate()
+        try:
+            stdout, _ = await proc.communicate()
+        except asyncio.CancelledError:
+            # Decided elsewhere. notify-send closes its notification on SIGINT
+            # ("Wait cancelled, closing notification"); killed, it leaves it
+            # on screen, and approved cards' toasts stayed for half an hour
+            # (2026-11-30).
+            try:
+                proc.send_signal(signal.SIGINT)
+                await asyncio.wait_for(proc.wait(), 2)
+            except ProcessLookupError:
+                pass
+            except asyncio.TimeoutError:
+                proc.kill()
+            raise
         return stdout.decode().strip() or None
 
     # -- Service control -----------------------------------------------------
