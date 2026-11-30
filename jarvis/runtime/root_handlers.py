@@ -22,6 +22,7 @@ from .llm_bridge import ask_llm
 from .output_hooks import emit_activity
 from .root_context import (
     build_root_context,
+    chat_actions,
     compact_payload_for_llm,
     configure_call_hint,
     format_server_docs,
@@ -206,6 +207,46 @@ def _settings_named(text: str, props: Any) -> list[str]:
     return [
         p["key"] for p in props or [] if isinstance(p, dict) and p.get("key") in named
     ]
+
+
+def failed_call_note(calls: list[str]) -> str:
+    """FAILED_CALL: find out why a call failed before retrying it or giving up (#357).
+
+    Replaying Yakup's `yay -R pfetch` ("target not found"; yay had installed
+    pfetch-rs) on his model: without it, 4 of 8 runs told him pfetch was not
+    installed; with it, none gave up. "status" stays out of the examples: the
+    model took it for its own `status` action. The last sentence halves (8 to 4
+    of 8) deleting a near match unasked (q3-report-final.pdf for "the q3
+    report"); the approval card for the call is what really stops it.
+    """
+    if not calls:
+        return ""
+    return (
+        f"\nFAILED_CALL: {'; '.join(calls)} failed. Before you run it again, or tell "
+        "the user it cannot be done, find out why: make a call that only reads (a "
+        "list, a search, a lookup) and compare what it reports with what you sent. "
+        "If what the user asked about turns out to go by another name, tell the "
+        "user what you found and ask before you change or remove it."
+    )
+
+
+def _failed_calls(app: Any, outcomes: list[dict[str, Any]]) -> list[str]:
+    known = getattr(app, "_pid_tools", None) or {}
+    calls = []
+    for outcome in outcomes:
+        # A REMIND carries no status code, which outcome() reads as failed.
+        if outcome.get("type") not in _FAILURE_SIGNAL_TYPES:
+            continue
+        if action_events.outcome(outcome)[0] != "failed":
+            continue
+        pid = outcome.get("pid")
+        server_tool = known.get(pid)
+        if server_tool:
+            server, tool = server_tool
+            calls.append(f"{tool} ({action_events.short_server(server)})")
+        else:
+            calls.append(f"Task {pid}")
+    return calls
 
 
 async def _config_hint_for_signals(
@@ -457,6 +498,13 @@ async def _answer_signals(
         if goal_ctx:
             parts.append(f"INTENT: {owning_goal.description}")
             parts.append(f"GOAL_STATE: {compact_payload_for_llm(goal_ctx)}")
+        actions = chat_actions(
+            app,
+            getattr(owning_goal, "chat_session", None)
+            or getattr(app.sessions, "current_id", None),
+        )
+        if actions:
+            parts.append(actions)
         if one:
             parts.append(f"SIGNAL: {json.dumps(one.signal)}")
         else:
@@ -495,6 +543,8 @@ async def _answer_signals(
     context += await _config_hint_for_signals(
         app, logger, outcomes, owning_goal, signal_text
     )
+    # Before _tools_after_login, which takes each finished pid's tool off the map.
+    context += failed_call_note(_failed_calls(app, outcomes))
     for outcome in outcomes:
         context += await _tools_after_login(app, logger, outcome)
     context += stop.stopped_note(app, getattr(owning_goal, "id", None))
