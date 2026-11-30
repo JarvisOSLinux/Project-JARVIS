@@ -497,7 +497,8 @@ async def _to_turn(
     A request whose approval card waits holds its signals until the user
     decides (`turns.hold`), so it cannot plan again and show another card.
     While a card of another request in the chat waits, plain reminders start
-    no turn.
+    no turn. A request that ends while its signals wait for their turn gets
+    one line per task, like one that had ended when they came.
     """
     if not owning_goal or _ended(owning_goal):
         rest = _results_nobody_waits_for(app, logger, items)
@@ -524,6 +525,10 @@ async def _to_turn(
         return
 
     async def answer(batch: list[_Arrived]) -> None:
+        if _ended(owning_goal):
+            # Ended by the turn before this one, while these waited for theirs.
+            _results_nobody_waits_for(app, logger, batch)
+            return
         # A plain reminder is not kept: the next one carries anything new.
         kept = [
             i

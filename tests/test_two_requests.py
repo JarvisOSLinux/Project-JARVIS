@@ -167,6 +167,9 @@ def model(monkeypatch):
     m = _Model()
     monkeypatch.setattr(root_handlers, "ask_llm", m.ask)
     monkeypatch.setattr(root_handlers, "build_root_context", lambda *a, **k: "ROOT")
+    monkeypatch.setattr(
+        root_handlers, "_config_hint_for_signals", AsyncMock(return_value="")
+    )
     monkeypatch.setattr(turns, "COALESCE_SECONDS", 0.05)
     return m
 
@@ -177,6 +180,10 @@ def _remind(pid=1, at="r1"):
 
 def _signal(app, sig):
     return root_handlers.on_dispatch_signal(app, _LOG, dict(sig))
+
+
+def _exit(pid):
+    return {"type": "EXIT", "pid": pid, "data": "200 done", "timestamp": f"e{pid}"}
 
 
 @pytest.mark.unit
@@ -274,6 +281,44 @@ class TestTheSameCallTwice:
         assert app.confirmation.waiting_for(fingerprint)["id"] == "c1"
         assert app.confirmation.waiting_for(None) is None
         assert "fingerprint" not in app.confirmation.list_pending()[0]
+
+
+@pytest.mark.unit
+class TestEndedWhileWaiting:
+    def test_a_result_queued_behind_the_turn_that_ended_its_request(
+        self, two, model, monkeypatch
+    ):
+        """06:55:46 the wishlist was answered; 06:56:10 it was answered again."""
+        app, _, wishlist = two
+        app.goals.link_tasks(wishlist.id, [4, 5])
+        app._pid_tools = {4: ("brave", "brave_web_search"), 5: ("brave", "web")}
+        app.dispatch.get_server_manifest = AsyncMock(return_value={})
+        asked = []
+        gate, started = asyncio.Event(), asyncio.Event()
+
+        async def ask(app_, logger, context, skip_if=None, **kwargs):
+            asked.append(context)
+            started.set()
+            await gate.wait()
+            app.goals.complete_goal(wishlist.id, "answered")
+            return {"action": "respond", "output": "Here is what's on sale."}
+
+        monkeypatch.setattr(root_handlers, "ask_llm", ask)
+        app._act_on_root_response = AsyncMock()
+
+        async def run():
+            first = asyncio.create_task(_signal(app, _exit(4)))
+            await asyncio.wait_for(started.wait(), 5)
+            second = asyncio.create_task(_signal(app, _exit(5)))
+            await asyncio.sleep(0.05)
+            gate.set()
+            await asyncio.wait_for(asyncio.gather(first, second), 5)
+
+        asyncio.run(run())
+        assert len(asked) == 1, "a second answer for an answered request"
+        assert app.output_manager.said == [
+            "task 5 finished after its request had ended."
+        ]
 
 
 # --- checking a job again and again ---------------------------------------------
