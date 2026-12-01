@@ -181,6 +181,26 @@ def compact_payload_for_llm(
     return f"{text[:max_chars]} ... [truncated {omitted} chars]"
 
 
+def _with_cards(app: Any, goals: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """GOALS, each request whose approval card waits marked with what it asks.
+
+    While a card waits, its request plans nothing and its reminders start no
+    turn. Before this, a turn for another message in the chat saw that
+    request as merely active, so the model could not say what it waited on
+    (2026-11-30).
+    """
+    confirmation = getattr(app, "confirmation", None)
+    pending = confirmation.list_pending() if confirmation is not None else []
+    asked: Dict[Any, List[str]] = {}
+    for card in pending if isinstance(pending, list) else []:
+        lines = card.get("tool_lines") or card.get("tool_names") or []
+        asked.setdefault(card.get("session_id"), []).extend(lines)
+    for goal in goals:
+        if goal.get("id") in asked:
+            goal["awaiting_approval"] = asked[goal["id"]]
+    return goals
+
+
 def build_root_context(
     app: Any,
     logger: Logger,
@@ -209,7 +229,7 @@ def build_root_context(
 
     active_goals = app.goals.get_context()
     if active_goals:
-        parts.append(f"GOALS: {json.dumps(active_goals)}")
+        parts.append(f"GOALS: {json.dumps(_with_cards(app, active_goals))}")
 
     session = getattr(app.sessions, "current", None)
     if session is not None:

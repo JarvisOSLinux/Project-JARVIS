@@ -871,8 +871,8 @@ def _already_asked(app: Any, logger: Logger, tasks: list, fingerprint: str) -> b
     """True, and the user told so, when this batch is on a card still waiting.
 
     In Yakup's test (2026-11-30) the same send_input "Y" showed on two cards
-    a few seconds apart, and the second one's turn ran while he still had
-    the first in front of him. The batch is matched as the model sent it,
+    a few seconds apart, and the second one's turn ran while the user still had
+    the first in front of them. The batch is matched as the model sent it,
     before any guard renamed a job.
     """
     confirmation = getattr(app, "confirmation", None)

@@ -1,8 +1,8 @@
 """Two requests open in one chat, and one approval card at a time.
 
 Yakup's test of #359 (session acba7050, 2026-11-30): "run the system update"
-started `pacman -Syu` as a job, and a minute later he asked what was on sale
-from his Steam wishlist. Every dispatch was filed under the newest request,
+started `pacman -Syu` as a job, and a minute later the user asked what was on sale
+from their Steam wishlist. Every dispatch was filed under the newest request,
 so the update's reminder turns put their cards under the wishlist question,
 never saw a card of their own waiting, and planned again: three cards for
 one "Y" to pacman's prompt. Then the model checked the job's status again
@@ -11,12 +11,14 @@ and again, every 10 to 30 s, saying nothing, until the chain limit.
 
 import asyncio
 import contextvars
+import json
 import logging
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
 
+from jarvis.config import Config
 from jarvis.core.command_parser import TaskParser
 from jarvis.core.confirmation_manager import ConfirmationManager
 from jarvis.dispatch.goal_manager import GoalManager
@@ -27,6 +29,7 @@ from jarvis.runtime import (
     root_handlers,
     turns,
 )
+from jarvis.runtime.root_context import build_root_context
 
 _LOG = logging.getLogger("test")
 _SHELL = "com.github.yakupatahanov.jarvis-shell-system-mcp"
@@ -281,6 +284,29 @@ class TestTheSameCallTwice:
         assert app.confirmation.waiting_for(fingerprint)["id"] == "c1"
         assert app.confirmation.waiting_for(None) is None
         assert "fingerprint" not in app.confirmation.list_pending()[0]
+
+
+@pytest.mark.unit
+class TestTheModelKnowsWhatWaits:
+    def test_goals_name_the_waiting_card(self, two, tmp_path, monkeypatch):
+        """A turn for the wishlist sees why the update waits."""
+        app, update, wishlist = two
+        monkeypatch.setattr(Config, "JARVIS_DATA_DIR", str(tmp_path))
+        asyncio.run(_card(app, update.id))
+
+        context = build_root_context(app, _LOG)
+        goals = json.loads(context.split("GOALS: ", 1)[1].splitlines()[0])
+        by_id = {g["id"]: g for g in goals}
+        assert by_id[update.id]["awaiting_approval"] == (
+            app.confirmation.list_pending()[0]["tool_lines"]
+        )
+        assert "send_input" in by_id[update.id]["awaiting_approval"][0]
+        assert "awaiting_approval" not in by_id[wishlist.id]
+
+    def test_nothing_waits_nothing_marked(self, two, tmp_path, monkeypatch):
+        app, _, _ = two
+        monkeypatch.setattr(Config, "JARVIS_DATA_DIR", str(tmp_path))
+        assert "awaiting_approval" not in build_root_context(app, _LOG)
 
 
 @pytest.mark.unit
