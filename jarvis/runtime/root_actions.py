@@ -1030,6 +1030,16 @@ async def act_on_root_response(
 
     action = parsed["action"]
     logger.info(f"JARVIS: Root action='{action}'")
+    if turns.may_only_speak():
+        # A reminder under the request's own approval card. Ending the request
+        # here would close the card the user has in front of them.
+        if action not in ("respond", "wait"):
+            logger.info(
+                f"JARVIS: '{action}' not done: its request's approval card waits "
+                "for the user"
+            )
+            return
+        parsed["goal_updates"] = []
     if _checked_just_now(parsed, depth):
         logger.info(
             f"JARVIS: a second status check of goal [{parsed.get('goal_id')}] in a "

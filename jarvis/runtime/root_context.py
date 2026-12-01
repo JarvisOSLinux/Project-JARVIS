@@ -184,10 +184,9 @@ def compact_payload_for_llm(
 def _with_cards(app: Any, goals: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """GOALS, each request whose approval card waits marked with what it asks.
 
-    While a card waits, its request plans nothing and its reminders start no
-    turn. Before this, a turn for another message in the chat saw that
-    request as merely active, so the model could not say what it waited on
-    (2026-11-30).
+    While a card waits, its request plans nothing. Before this, a turn for
+    another message in the chat saw that request as merely active, so the
+    model could not say what it waited on (2026-11-30).
     """
     confirmation = getattr(app, "confirmation", None)
     pending = confirmation.list_pending() if confirmation is not None else []

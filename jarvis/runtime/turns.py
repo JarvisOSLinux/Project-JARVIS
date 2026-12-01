@@ -30,25 +30,38 @@ progressing…"). A request now has one lane:
   newest one. With a wishlist question asked after a system update, every
   update turn filed its card under the wishlist, never saw a card of its
   own waiting, and showed another: three cards for one "Y" (2026-11-30).
-  And while any card of the chat waits, a plain reminder starts no turn:
-  the user has a question in front of them, and the next reminder after
-  their answer carries anything new.
+  Reminders of running tasks keep coming while a card waits. One of another
+  request gets its usual turn. One of the card's own request gets a turn
+  that may only wait or speak (`words_only`): the model may remind the user,
+  and cannot send anything or end the request under the card.
 """
 
 from __future__ import annotations
 
 import asyncio
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from logging import Logger
-from typing import Any, AsyncIterator, Awaitable, Callable, Dict, List, Optional
+from typing import (
+    Any,
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Dict,
+    Iterator,
+    List,
+    Optional,
+)
 
 # How long a signal waits for the request's other tasks before its turn.
 COALESCE_SECONDS = 1.0
 
 # The request whose turn runs, in the task that runs it.
 _TURN_FOR: ContextVar[Optional[str]] = ContextVar("jarvis_turn_for", default=None)
+
+# Whether the turn that runs may only wait or speak (a reminder under a card).
+_WORDS_ONLY: ContextVar[bool] = ContextVar("jarvis_words_only", default=False)
 
 
 @dataclass
@@ -191,18 +204,31 @@ def card_waiting(app: Any, goal_id: Optional[str]) -> bool:
     return any(p.get("session_id") == goal_id for p in confirmation.list_pending())
 
 
-def card_in_chat(app: Any, goal: Any) -> bool:
-    """True while an approval card of any request in the request's chat waits."""
+def card_lines(app: Any, goal_id: Optional[str]) -> List[str]:
+    """What the request's waiting cards ask, one line per call."""
     confirmation = getattr(app, "confirmation", None)
-    goals = getattr(app, "goals", None)
-    if goal is None or confirmation is None or goals is None:
-        return False
-    chat = getattr(goal, "chat_session", None)
-    for item in confirmation.list_pending():
-        owner = goals.get_goal(item["session_id"]) if item.get("session_id") else None
-        if owner is not None and getattr(owner, "chat_session", None) == chat:
-            return True
-    return False
+    if not goal_id or confirmation is None:
+        return []
+    return [
+        line
+        for p in confirmation.list_pending()
+        if p.get("session_id") == goal_id
+        for line in p.get("tool_lines") or p.get("tool_names") or []
+    ]
+
+
+@contextmanager
+def words_only(on: bool) -> Iterator[None]:
+    """While on, the turn's model may only wait or speak."""
+    token = _WORDS_ONLY.set(on)
+    try:
+        yield
+    finally:
+        _WORDS_ONLY.reset(token)
+
+
+def may_only_speak() -> bool:
+    return _WORDS_ONLY.get()
 
 
 def _held(app: Any) -> Dict[str, List[Any]]:

@@ -1,4 +1,4 @@
-"""Two requests open in one chat, and one approval card at a time.
+"""Two requests open in one chat, each with its own approval card.
 
 Yakup's test of #359 (session acba7050, 2026-11-30): "run the system update"
 started `pacman -Syu` as a job, and a minute later the user asked what was on sale
@@ -159,10 +159,11 @@ class TestEachRequestItsOwnCard:
 class _Model:
     def __init__(self):
         self.contexts = []
+        self.reply = {"action": "respond", "output": "ok"}
 
     async def ask(self, app, logger, context, skip_if=None, **kwargs):
         self.contexts.append(context)
-        return {"action": "respond", "output": "ok"}
+        return self.reply
 
 
 @pytest.fixture
@@ -189,20 +190,170 @@ def _exit(pid):
     return {"type": "EXIT", "pid": pid, "data": "200 done", "timestamp": f"e{pid}"}
 
 
+def _real_acts(app):
+    """Let the model's replies act, as they do in JARVIS."""
+    app.task_parser = TaskParser()
+    app.llm = SimpleNamespace(reset_history=lambda: None)
+
+    async def act(response, depth=0):
+        await root_actions.act_on_root_response(app, _LOG, response, depth, 15)
+
+    async def send(tasks, depth):
+        await dispatch_flow.dispatch_execute_tasks(app, _LOG, tasks, depth)
+
+    app._act_on_root_response = act
+    app._dispatch_execute_tasks = send
+
+
+_OTHER_YES = {**_YES, "params": {"job": "1", "text": "Y"}}
+
+
 @pytest.mark.unit
 class TestRemindersWhileACardWaits:
-    def test_no_turn_for_a_reminder_while_the_chat_has_a_card(self, two, model):
-        app, _, wishlist = two
-        app._act_on_root_response = AsyncMock()
+    """Yakup, 2026-12-01: reminders of running commands keep coming."""
+
+    @pytest.fixture(autouse=True)
+    def _quiet(self, monkeypatch):
+        monkeypatch.setattr(root_actions, "emit_activity", lambda *a, **k: None)
+        monkeypatch.setattr(
+            root_actions, "persist_assistant_turn", lambda *a, **k: None
+        )
+
+    def test_another_requests_reminder_gets_its_usual_turn(
+        self, two, model, monkeypatch
+    ):
+        """The update asks its "[Y/n]" while the wishlist's card waits."""
+        app, update, wishlist = two
+        _real_acts(app)
+        calls = _sent(monkeypatch)
+        model.reply = {"action": "dispatch", "tasks": [_OTHER_YES]}
 
         async def run():
             await _card(app, wishlist.id)
             await _signal(app, _remind())
 
         asyncio.run(run())
-        assert model.contexts == [], "06:45:19: this turn showed the third card"
+        assert calls == [update.id], "its own card, under its own request"
+        assert "AWAITING_APPROVAL" not in model.contexts[0]
 
-    def test_a_card_in_another_chat_holds_nothing_back(self, two, model):
+    def test_the_cards_own_reminder_says_what_waits(self, two, model):
+        app, update, _ = two
+        _real_acts(app)
+        app._running_jobs = {"pacman-Syu-d903": {"pid": 1, "server": _SHELL}}
+        model.reply = {"action": "respond", "output": "It waits for your Y."}
+
+        async def run():
+            await _card(app, update.id)
+            await _signal(app, _remind())
+
+        asyncio.run(run())
+        (context,) = model.contexts
+        note = context.split("AWAITING_APPROVAL: ", 1)[1]
+        assert "text=Y" in note
+        assert "dispatch send_input" not in context, "no invitation to ask again"
+        assert app.output_manager.said == ["It waits for your Y."]
+
+    @pytest.mark.parametrize(
+        "reply",
+        [
+            {"action": "dispatch", "tasks": [_OTHER_YES]},
+            {"action": "status", "goal_id": "g1"},
+            {"action": "search_tools", "capability": "shell"},
+            {"action": "wait"},
+        ],
+        ids=lambda r: r["action"],
+    )
+    def test_the_cards_own_reminder_sends_nothing(self, two, model, monkeypatch, reply):
+        app, update, _ = two
+        _real_acts(app)
+        calls = _sent(monkeypatch)
+        model.reply = reply
+        handled = AsyncMock()
+        monkeypatch.setattr(root_actions, "_handle_status", handled)
+        monkeypatch.setattr(root_actions, "_handle_search_tools", handled)
+
+        async def run():
+            await _card(app, update.id)
+            await _signal(app, _remind())
+
+        asyncio.run(run())
+        assert len(model.contexts) == 1, "the reminder reached the model"
+        handled.assert_not_awaited()
+        assert calls == []
+        assert len(app.confirmation.list_pending()) == 1
+        assert app.output_manager.said == []
+
+    def test_a_reply_under_the_card_does_not_end_the_request(self, two, model):
+        app, update, _ = two
+        _real_acts(app)
+        model.reply = {
+            "action": "respond",
+            "output": "Waiting for you.",
+            "goal_updates": [{"id": update.id, "status": "completed"}],
+        }
+
+        async def run():
+            await _card(app, update.id)
+            await _signal(app, _remind())
+
+        asyncio.run(run())
+        assert len(app.confirmation.list_pending()) == 1, "the card stays"
+        assert update in app.goals.get_active_goals()
+
+    def test_an_answer_written_before_the_user_decided_sends_nothing(
+        self, two, model, monkeypatch
+    ):
+        app, update, _ = two
+        _real_acts(app)
+        calls = _sent(monkeypatch)
+
+        async def ask(app_, logger, context, skip_if=None, **kwargs):
+            app.confirmation.resolve({"id": "c1", "approved": True})
+            return {"action": "dispatch", "tasks": [_OTHER_YES]}
+
+        monkeypatch.setattr(root_handlers, "ask_llm", ask)
+
+        async def run():
+            await _card(app, update.id)
+            await _signal(app, _remind())
+
+        asyncio.run(run())
+        assert app.confirmation.list_pending() == []
+        assert calls == [], "a second Y for the one just approved"
+
+    def test_after_the_decision_a_reminder_may_send_again(
+        self, two, model, monkeypatch
+    ):
+        app, update, _ = two
+        _real_acts(app)
+        calls = _sent(monkeypatch)
+        model.reply = {"action": "dispatch", "tasks": [_OTHER_YES]}
+
+        async def run():
+            await _card(app, update.id)
+            await _signal(app, _remind(at="r1"))
+            app.confirmation.resolve({"id": "c1", "approved": True})
+            await _signal(app, _remind(at="r2"))
+
+        asyncio.run(run())
+        assert calls == [update.id]
+
+    def test_a_result_in_the_same_batch_is_held(self, two, model):
+        app, update, _ = two
+        _real_acts(app)
+        app.goals.link_tasks(update.id, [2])
+        model.reply = {"action": "wait"}
+
+        async def run():
+            await _card(app, update.id)
+            await asyncio.gather(_signal(app, _remind()), _signal(app, _exit(2)))
+
+        asyncio.run(run())
+        (context,) = model.contexts
+        assert "200 done" not in context
+        assert [i.signal["pid"] for i in turns.take_held(app, update.id)] == [2]
+
+    def test_a_card_in_another_chat_changes_nothing(self, two, model):
         app, _, _ = two
         app._act_on_root_response = AsyncMock()
         elsewhere = app.goals.add_goal("rename my files", chat_session="s2")
@@ -214,34 +365,16 @@ class TestRemindersWhileACardWaits:
         asyncio.run(run())
         assert len(model.contexts) == 1
 
-    def test_a_result_is_still_answered(self, two, model):
+    def test_another_requests_result_is_still_answered(self, two, model):
         app, _, wishlist = two
         app._act_on_root_response = AsyncMock()
-        exit_ = {"type": "EXIT", "pid": 1, "data": "200 done", "timestamp": "e1"}
 
         async def run():
             await _card(app, wishlist.id)
-            await _signal(app, exit_)
+            await _signal(app, _exit(1))
 
         asyncio.run(run())
         assert len(model.contexts) == 1
-
-    def test_a_reminder_waiting_for_its_turn_is_dropped_once_a_card_shows(
-        self, two, model
-    ):
-        app, update, wishlist = two
-        app._act_on_root_response = AsyncMock()
-        app.goals.link_tasks(update.id, [2])  # another task runs, so it waits
-
-        async def run():
-            reminded = asyncio.create_task(_signal(app, _remind()))
-            await asyncio.sleep(0.02)  # within COALESCE_SECONDS
-            assert turns.active(app, update.id), "the reminder waits for its turn"
-            await _card(app, wishlist.id)
-            await reminded
-
-        asyncio.run(run())
-        assert model.contexts == []
 
 
 @pytest.mark.unit
