@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from logging import Logger
 from typing import Any, Callable, Sequence
 
+from ..config import Config
 from ..core.secret_scrubber import redact_secrets, redaction_notice
 from ..core.voice_state import VoiceState
 from . import action_events, askpass, attachments, password_wait, stop, turns
@@ -26,7 +27,9 @@ from .root_context import (
     compact_payload_for_llm,
     configure_call_hint,
     format_server_docs,
+    now_line,
     required_config_keys,
+    use_docs_now,
 )
 from .session_commands import handle_slash_command, session_reply
 
@@ -349,6 +352,7 @@ def _note_signal(
         finished.add(pid)
         askpass.task_ended(pid)
         newest.pop(pid, None)
+        _reminders_shown(app).pop(pid, None)
         return lambda: False
     if kind != "REMIND" or pid is None:
         return lambda: False
@@ -386,15 +390,17 @@ async def _tools_after_login(app: Any, logger: Logger, signal: dict[str, Any]) -
     listed = await app.dispatch.list_server_tools(server)
     tools = listed.get("tools", []) if isinstance(listed, dict) else []
     logger.info(f"JARVIS: {server} signed in; refreshed its tools ({len(tools)})")
+    docs = format_server_docs(
+        server,
+        tools,
+        error=listed.get("error") if isinstance(listed, dict) else None,
+        configurable_props=manifest.get("configurableProperties") or None,
+    )
     return (
         f"\nTOOLS_AFTER_SIGN_IN: {server} is signed in now, so it offers more than "
         "the sign-in tools it listed before. Its current tools:\n"
-        + format_server_docs(
-            server,
-            tools,
-            error=listed.get("error") if isinstance(listed, dict) else None,
-            configurable_props=manifest.get("configurableProperties") or None,
-        )
+        + docs
+        + (use_docs_now(server) if tools else "")
     )
 
 
@@ -494,9 +500,8 @@ async def _to_turn(
 ) -> None:
     """Answer signals in their request's lane (#284), or now when no request owns them.
 
-    A request whose approval card waits holds its signals until the user
-    decides (`turns.hold`), so it cannot plan again and show another card.
-    Its plain reminders still get a turn, which may only wait or speak. A
+    While the request's approval card waits, the turn may only wait or speak
+    (`_answer_signals`), so it cannot plan again and show another card. A
     request that ends while its signals wait for their turn gets one line per
     task, like one that had ended when they came.
     """
@@ -518,17 +523,6 @@ async def _to_turn(
             # Ended by the turn before this one, while these waited for theirs.
             _results_nobody_waits_for(app, logger, batch)
             return
-        if turns.card_waiting(app, owning_goal.id):
-            results = [i for i in batch if not _plain_reminder(i)]
-            if results:
-                turns.hold(app, owning_goal.id, results)
-                logger.info(
-                    f"JARVIS: holding {len(results)} signal(s) of goal "
-                    f"[{owning_goal.id}] until the user decides on its approval card"
-                )
-            batch = [i for i in batch if _plain_reminder(i)]
-            if not batch:
-                return
         await _answer_signals(app, logger, owning_goal, batch)
 
     await turns.deliver(
@@ -547,13 +541,68 @@ def _plain_reminder(item: _Arrived) -> bool:
     return kind == "REMIND" and item.exit_data is None
 
 
+_RUNNING_FOR = re.compile(r"^Running for \d+s\s*")
+
+
+def _shows_nothing_new(app: Any, live: list[_Arrived], asked: list[str]) -> bool:
+    """True when each reminder here shows what its task's last reminder turn did.
+
+    Yakup's system update (2026-12-01): a reminder comes, nothing has
+    changed, JARVIS stays quiet; when one shows pacman's "[Y/n]", it asks the
+    user with a card. What a reminder shows is its task's output, the
+    request's waiting card and the password popup's note; the seconds it has
+    run do not count. A turn with a result in it is news.
+    """
+    if not live or not all(_plain_reminder(i) for i in live):
+        return False
+    shown = _reminders_shown(app)
+    same = True
+    for item in live:
+        pid = item.signal.get("pid")
+        news = (
+            _RUNNING_FOR.sub("", action_events.signal_output(item.signal)[1]),
+            tuple(asked),
+            password_wait.popup_notes(app, [pid]),
+        )
+        same = same and shown.get(pid) == news
+        shown[pid] = news
+    return same
+
+
+def _reminders_shown(app: Any) -> dict:
+    """PID -> what its last reminder turn showed."""
+    shown = getattr(app, "_reminders_shown", None)
+    if shown is None:
+        shown = app._reminders_shown = {}
+    return shown
+
+
 def _card_note(asked: list[str]) -> str:
-    """What a reminder's turn is told while its request's card waits."""
+    """What a signal's turn is told while its request's card waits."""
     return (
         "\nAWAITING_APPROVAL: this request already waits for the user to approve "
         f"{json.dumps(asked)}. Nothing of it is sent until they decide, so do not "
-        'ask again. Say nothing ({"action": "wait"}), or tell them in a sentence '
-        "what waits for them (respond)."
+        'ask again or start anything else. Say nothing ({"action": "wait"}), or '
+        "tell them in a sentence what waits for them or what a result here says "
+        "(respond)."
+    )
+
+
+def late_approval_note(calls: list[str], ended: list[str]) -> str:
+    """LATE_APPROVAL: a call approved after what it was for had ended, and failed.
+
+    Yakup, 2026-12-01: a card is not taken back when its task ends first;
+    the approved call fails, JARVIS is told, and it ends by asking the user
+    what they want, in words rather than with another card.
+    """
+    if not calls:
+        return ""
+    return (
+        f"\nLATE_APPROVAL: {'; '.join(calls)} ran when the user approved it, after "
+        f"{'; '.join(ended)} had ended while the approval waited; that is likely "
+        "why it failed. Do not start anything again on your own: tell the user "
+        "what happened, ask what they want now (for example, start it again or "
+        "leave it), and complete the request with that question as your reply."
     )
 
 
@@ -588,7 +637,7 @@ async def _answer_signals(
 
     if owning_goal:
         goal_ctx = app.goals.get_goal_context(owning_goal.id)
-        parts = []
+        parts = [now_line()]
         if goal_ctx:
             parts.append(f"INTENT: {owning_goal.description}")
             parts.append(f"GOAL_STATE: {compact_payload_for_llm(goal_ctx)}")
@@ -637,16 +686,42 @@ async def _answer_signals(
     context += await _config_hint_for_signals(
         app, logger, outcomes, owning_goal, signal_text
     )
-    # Before _tools_after_login, which takes each finished pid's tool off the map.
-    context += failed_call_note(_failed_calls(app, outcomes))
-    for outcome in outcomes:
-        context += await _tools_after_login(app, logger, outcome)
-    context += stop.stopped_note(app, getattr(owning_goal, "id", None))
-    from .dispatch_flow import job_note
-
+    goal_id = getattr(owning_goal, "id", None)
     # Read before the model answers: the user may decide meanwhile, and an
     # answer written under the card must not send the same call again.
-    asked = turns.card_lines(app, getattr(owning_goal, "id", None))
+    asked = turns.card_lines(app, goal_id)
+    if asked:
+        turns.ended_under_card(
+            app,
+            goal_id,
+            [
+                _task_title(app, i.signal.get("pid"))
+                for i in live
+                if str(i.outcome.get("type") or "").upper() in _ENDS
+            ],
+        )
+    # Before _tools_after_login, which takes each finished pid's tool off the map.
+    failed, late, ended_before = [], [], []
+    for outcome in outcomes:
+        ended = (
+            turns.take_approved_after(app, outcome.get("pid"))
+            if str(outcome.get("type") or "").upper() in _ENDS
+            else []
+        )
+        call = _failed_calls(app, [outcome])
+        if call and ended:
+            late += call
+            ended_before += [t for t in ended if t not in ended_before]
+        else:
+            failed += call
+    if not asked:
+        context += failed_call_note(failed)
+    context += late_approval_note(late, ended_before)
+    for outcome in outcomes:
+        context += await _tools_after_login(app, logger, outcome)
+    context += stop.stopped_note(app, goal_id)
+    from .dispatch_flow import job_note
+
     if asked:
         context += _card_note(asked)
     else:
@@ -659,6 +734,13 @@ async def _answer_signals(
             if str(i.signal.get("type") or "").upper() == "REMIND"
         ],
     )
+    quiet = _shows_nothing_new(app, live, asked) and not Config.PROGRESS_MESSAGES
+    if quiet:
+        context += (
+            "\nNOTHING_NEW: these reminders show what the last ones did. Say "
+            'nothing ({"action": "wait"}) unless something needs doing; a message '
+            "would not be shown."
+        )
 
     response = await ask_llm(
         app,
@@ -675,7 +757,7 @@ async def _answer_signals(
             "newer reminder replaced it"
         )
         return
-    with turns.words_only(bool(asked)):
+    with turns.words_only(bool(asked)), turns.nothing_new(quiet):
         await app._act_on_root_response(response)
 
 
@@ -774,10 +856,6 @@ async def on_confirmation_response(
     stop.claim_turn(app, pending.session_id)
     async with turns.turn(app, pending.session_id):
         await _resume_after_confirmation(app, logger, pending)
-    held = turns.take_held(app, pending.session_id)
-    if held:
-        goal = app.goals.get_goal(pending.session_id)
-        await _to_turn(app, logger, goal, held)
 
 
 def _confirm_outcome(pending: Any) -> tuple[str, str]:
@@ -816,6 +894,7 @@ def _denial_note(pending: Any) -> str:
 
 async def _resume_after_confirmation(app: Any, logger: Logger, pending: Any) -> None:
     action_events.end(app, f"confirm:{pending.request_id}", *_confirm_outcome(pending))
+    ended_meanwhile = turns.take_ended_under_card(app, pending.session_id)
 
     logger.info(
         f"JARVIS: Confirmation resolved: id={pending.request_id}, "
@@ -877,6 +956,7 @@ async def _resume_after_confirmation(app: Any, logger: Logger, pending: Any) -> 
         note_dispatched_tools(
             app, _extract_pids_from_result(result), pending.approved_tasks
         )
+        turns.approved_after(app, _extract_pids_from_result(result), ended_meanwhile)
 
         if pending.session_id:
             pids = _extract_pids_from_result(result)

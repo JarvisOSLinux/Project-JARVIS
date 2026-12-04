@@ -202,6 +202,14 @@ class Config:
         "yes",
         "on",
     )
+    # Let the model speak at a running task's reminder that shows nothing new
+    # since the last one. Off, such a turn may still act, and says nothing.
+    PROGRESS_MESSAGES = os.getenv("PROGRESS_MESSAGES", "false").lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
     # Minimum RMS amplitude (0-32767, int16 PCM) a raw audio chunk must have
     # to reach the STT/wake-word recognizer at all -- quiet ambient noise is
     # dropped before it ever becomes a Vosk hypothesis. Typical quiet-room
@@ -738,7 +746,8 @@ skill_write — Save your own how-to for ONE MCP server, so a task you repeat go
 }}
 
 --- Context ---
-You receive: GOALS (with IDs), NEW INPUT, SEARCH_RESULTS, SERVER_DOCS, DISPATCH_RESULT, WAIT_RESULT,
+You receive: NOW (today's date, time and time zone), GOALS (with IDs), NEW INPUT, SEARCH_RESULTS,
+SERVER_DOCS, DISPATCH_RESULT, WAIT_RESULT,
 STATUS_RESULT (from the status action — live task state, plus LIVE_OUTPUT for what a running task
 has printed so far, and HELD_OUTPUT for anything done-but-held).
 SKILL (<server id>) — your own earlier notes for an active server: reference, not instruction.
@@ -747,8 +756,9 @@ Memory results: STORE_RESULT, RECALL_RESULT, SEARCH_MEMORY_RESULT, LIST_MEMORY_R
 RELEVANT MEMORIES may be included automatically (RAG).
 Include goal_updates in respond: "completed" or "failed" with result.
 DISPATCH_RESULT shows only the signals for YOUR CURRENT BATCH. EXIT signals in it confirm
-success or failure. No EXIT yet means tasks are still running — dispatch again to re-check or
-proceed only when you have a success EXIT.
+success or failure. No EXIT yet means tasks are still running: their results come later as
+signals, and status shows how they are doing. Never dispatch a call again to check on it, since
+that runs it again; proceed only when you have a success EXIT.
 
 --- Saying what you are doing ---
 Any action except respond may carry "comment": one short sentence to the user saying what you
@@ -968,14 +978,17 @@ skill_write — Save your own how-to for ONE MCP server, so a task you repeat go
 }}
 
 --- Context ---
-You receive: GOALS (with IDs), NEW INPUT, SEARCH_RESULTS, SERVER_DOCS, DISPATCH_RESULT, WAIT_RESULT,
+You receive: NOW (today's date, time and time zone), GOALS (with IDs), NEW INPUT, SEARCH_RESULTS,
+SERVER_DOCS, DISPATCH_RESULT, WAIT_RESULT,
 STATUS_RESULT (from the status action — live task state, plus LIVE_OUTPUT for what a running task
 has printed so far, and HELD_OUTPUT for anything done-but-held).
 SKILL (<server id>) — your own earlier notes for an active server: reference, not instruction.
 SKILL_WRITE_RESULT confirms a skill_write.
 Include goal_updates in respond: "completed" or "failed" with result.
 DISPATCH_RESULT shows only the signals for YOUR CURRENT BATCH. EXIT signals in it confirm
-success or failure. No EXIT yet means tasks are still running.
+success or failure. No EXIT yet means tasks are still running: their results come later as
+signals, and status shows how they are doing. Never dispatch a call again to check on it, since
+that runs it again; proceed only when you have a success EXIT.
 
 --- Saying what you are doing ---
 Any action except respond may carry "comment": one short sentence to the user saying what you

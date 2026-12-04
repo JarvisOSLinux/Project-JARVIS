@@ -239,9 +239,11 @@ class _App:
         self.output_manager = _Output()
         self.confirmation = ConfirmationManager()
         self.acted = []
+        self.only_speak = []
 
     async def _act_on_root_response(self, response):
         self.acted.append(response)
+        self.only_speak.append(turns.may_only_speak())
 
 
 class _Model:
@@ -312,7 +314,8 @@ def _signal(app, sig):
 
 @pytest.mark.unit
 class TestOneCardAtATime:
-    def test_a_result_waits_while_the_requests_card_waits(self, flow):
+    def test_a_result_under_the_card_gets_a_turn_that_may_only_speak(self, flow):
+        """Yakup, 2026-12-01: signals keep coming, and nothing is sent under a card."""
         app, goals, model = flow
         goal = goals.add_goal("Use yay to remove pfetch", chat_session="s1")
         goals.link_tasks(goal.id, [3, 4])
@@ -320,7 +323,6 @@ class TestOneCardAtATime:
         async def run():
             await _card(app, goal.id)
             await _signal(app, _exit(3, "500 error: target not found: pfetch"))
-            assert model.contexts == [], "no turn, so no second card"
             await root_handlers.on_confirmation_response(
                 app, _LOG, {"id": "c1", "approved": True}
             )
@@ -328,9 +330,11 @@ class TestOneCardAtATime:
         asyncio.run(run())
         assert app.resumed == ["c1"]
         (context,) = model.contexts
-        assert "target not found: pfetch" in context, "answered once decided"
+        assert "target not found: pfetch" in context, "told at once"
+        assert "AWAITING_APPROVAL" in context
+        assert app.only_speak == [True], "and not again once decided"
 
-    def test_a_result_already_queued_is_held_once_a_card_appears(self, flow):
+    def test_a_result_already_queued_cannot_ask_again_once_a_card_appears(self, flow):
         """04:19:09: pid 4's turn showed a card, then pid 3's queued turn showed another."""
         app, goals, model = flow
         goal = goals.add_goal("Use yay to remove pfetch", chat_session="s1")
@@ -347,11 +351,11 @@ class TestOneCardAtATime:
             await asyncio.wait_for(asyncio.gather(first, second), 5)
 
         asyncio.run(run())
-        assert len(model.contexts) == 1
-        held = turns.take_held(app, goal.id)
-        assert [i.signal["pid"] for i in held] == [3]
+        assert len(model.contexts) == 2
+        assert "AWAITING_APPROVAL" in model.contexts[1]
+        assert app.only_speak == [False, True]
 
-    def test_a_plain_reminder_gets_its_turn_and_is_not_kept(self, flow):
+    def test_a_plain_reminder_gets_a_turn_that_may_only_speak(self, flow):
         app, goals, model = flow
         goal = goals.add_goal("update", chat_session="s1")
         goals.link_tasks(goal.id, [5])
@@ -363,9 +367,9 @@ class TestOneCardAtATime:
             )
 
         asyncio.run(run())
-        assert turns.take_held(app, goal.id) == []
         (context,) = model.contexts
-        assert "AWAITING_APPROVAL" in context, "a turn that may only wait or speak"
+        assert "AWAITING_APPROVAL" in context
+        assert app.only_speak == [True]
 
     def test_a_request_that_ends_closes_its_card(self, flow):
         app, goals, _ = flow
@@ -373,14 +377,14 @@ class TestOneCardAtATime:
 
         async def run():
             await _card(app, goal.id)
-            turns.hold(app, goal.id, ["a held result"])
+            turns.ended_under_card(app, goal.id, ["yay -R pfetch"])
             goal_updates.apply_goal_updates(
                 app, [{"id": goal.id, "status": "failed", "result": "not installed"}]
             )
 
         asyncio.run(run())
         assert app.confirmation.list_pending() == []
-        assert turns.take_held(app, goal.id) == []
+        assert turns.take_ended_under_card(app, goal.id) == []
         (ended,) = [a for a in app.output_manager.actions if a["phase"] == "end"]
         assert ended["id"] == "confirm:c1" and ended["status"] == "stopped"
 

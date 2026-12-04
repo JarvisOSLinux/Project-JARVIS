@@ -20,20 +20,22 @@ progressing…"). A request now has one lane:
   own signal's turn comes. In the app, "The system update has completed
   successfully!" came twice: the status check read pacman's result while
   its EXIT waited for the turn, and the EXIT's turn said it again;
-- while an approval card of the request waits for the user, its results
-  wait too (`hold`), and are answered once the user decides. Each turn in
-  between had planned again, so one request showed nine cards, and
-  approving the stale ones ran steps the model had moved past, a password
-  popup each (2026-11-30). A request that ends closes its waiting cards
-  (`close_cards`), so approving one later cannot start it again;
+- while an approval card of the request waits for the user, a turn of the
+  request may only wait or speak (`words_only`). Each turn in between had
+  planned again, so one request showed nine cards, and approving the stale
+  ones ran steps the model had moved past, a password popup each
+  (2026-11-30). A request that ends closes its waiting cards (`close_cards`),
+  so approving one later cannot start it again;
 - a turn's actions belong to its own request (`working_for`), not to the
   newest one. With a wishlist question asked after a system update, every
   update turn filed its card under the wishlist, never saw a card of its
   own waiting, and showed another: three cards for one "Y" (2026-11-30).
-  Reminders of running tasks keep coming while a card waits. One of another
-  request gets its usual turn. One of the card's own request gets a turn
-  that may only wait or speak (`words_only`): the model may remind the user,
-  and cannot send anything or end the request under the card.
+  Signals keep coming while a card waits (Yakup, 2026-12-01: "don't
+  pause"). One of another request gets its usual turn. One of the card's own
+  request, a result included, gets a turn that may only wait or speak: the
+  model may tell the user, and cannot send anything or end the request under
+  the card. A task that ends meanwhile is not taken off the card: a call the
+  user approves after it fails, and the model is told why (`approved_after`).
 """
 
 from __future__ import annotations
@@ -60,8 +62,11 @@ COALESCE_SECONDS = 1.0
 # The request whose turn runs, in the task that runs it.
 _TURN_FOR: ContextVar[Optional[str]] = ContextVar("jarvis_turn_for", default=None)
 
-# Whether the turn that runs may only wait or speak (a reminder under a card).
+# Whether the turn that runs may only wait or speak (a signal under a card).
 _WORDS_ONLY: ContextVar[bool] = ContextVar("jarvis_words_only", default=False)
+
+# Whether the turn that runs answers reminders that show nothing new.
+_NOTHING_NEW: ContextVar[bool] = ContextVar("jarvis_nothing_new", default=False)
 
 
 @dataclass
@@ -120,6 +125,8 @@ def result_seen(app: Any, pid: Any) -> bool:
 def forget(app: Any, pids: Any) -> None:
     """A new task took these PIDs: dispatch counts from 1 again after a restart."""
     _seen(app).difference_update(pids or ())
+    for pid in pids or ():
+        _approved_after(app).pop(pid, None)
 
 
 @asynccontextmanager
@@ -196,14 +203,6 @@ async def deliver(
 # --- a request waiting on the user's approval ---------------------------------
 
 
-def card_waiting(app: Any, goal_id: Optional[str]) -> bool:
-    """True while an approval card of the request waits for the user."""
-    confirmation = getattr(app, "confirmation", None)
-    if not goal_id or confirmation is None:
-        return False
-    return any(p.get("session_id") == goal_id for p in confirmation.list_pending())
-
-
 def card_lines(app: Any, goal_id: Optional[str]) -> List[str]:
     """What the request's waiting cards ask, one line per call."""
     confirmation = getattr(app, "confirmation", None)
@@ -231,28 +230,61 @@ def may_only_speak() -> bool:
     return _WORDS_ONLY.get()
 
 
-def _held(app: Any) -> Dict[str, List[Any]]:
-    held = getattr(app, "_held_for_card", None)
-    if held is None:
-        held = app._held_for_card = {}
-    return held
+@contextmanager
+def nothing_new(on: bool) -> Iterator[None]:
+    """While on, the turn's model says nothing to the user (PROGRESS_MESSAGES off)."""
+    token = _NOTHING_NEW.set(on)
+    try:
+        yield
+    finally:
+        _NOTHING_NEW.reset(token)
 
 
-def hold(app: Any, goal_id: str, items: List[Any]) -> None:
-    """Keep the request's results until the user decides on its card."""
-    if items:
-        _held(app).setdefault(goal_id, []).extend(items)
+def keeps_quiet() -> bool:
+    return _NOTHING_NEW.get()
 
 
-def take_held(app: Any, goal_id: Optional[str]) -> List[Any]:
-    """The request's held results, which are then no longer held."""
-    return _held(app).pop(goal_id, []) if goal_id else []
+def _ended_under_card(app: Any) -> Dict[str, List[str]]:
+    ended = getattr(app, "_ended_under_card", None)
+    if ended is None:
+        ended = app._ended_under_card = {}
+    return ended
+
+
+def ended_under_card(app: Any, goal_id: Optional[str], tasks: List[str]) -> None:
+    """These tasks of the request ended while its card waited."""
+    if goal_id and tasks:
+        _ended_under_card(app).setdefault(goal_id, []).extend(tasks)
+
+
+def take_ended_under_card(app: Any, goal_id: Optional[str]) -> List[str]:
+    """What ended while the request's card waited; the card is decided now."""
+    return _ended_under_card(app).pop(goal_id, []) if goal_id else []
+
+
+def _approved_after(app: Any) -> Dict[Any, List[str]]:
+    late = getattr(app, "_approved_after", None)
+    if late is None:
+        late = app._approved_after = {}
+    return late
+
+
+def approved_after(app: Any, pids: Any, ended: List[str]) -> None:
+    """These tasks were approved after the request's `ended` tasks had ended."""
+    if ended:
+        for pid in pids or ():
+            _approved_after(app)[pid] = list(ended)
+
+
+def take_approved_after(app: Any, pid: Any) -> List[str]:
+    """What had ended before the task's approval, once; [] for any other task."""
+    return _approved_after(app).pop(pid, [])
 
 
 def close_cards(app: Any, goal_ids: Any, status: str, why: str) -> int:
     """Close the requests' waiting cards without a model turn; how many closed.
 
-    What the cards' requests held goes too: those requests have ended.
+    What ended under the cards is forgotten too: those requests have ended.
     """
     from . import action_events
 
@@ -265,7 +297,7 @@ def close_cards(app: Any, goal_ids: Any, status: str, why: str) -> int:
             action_events.end(app, f"confirm:{item['id']}", status, why)
             closed += 1
     for goal_id in goal_ids:
-        take_held(app, goal_id)
+        take_ended_under_card(app, goal_id)
     if closed and getattr(app, "_gui_clients", None):
         from .io import broadcast_to_gui_clients, enrich_pending_with_goals
 

@@ -26,6 +26,7 @@ from .root_context import (
     format_search_results,
     format_server_docs,
     server_not_installed,
+    use_docs_now,
 )
 
 
@@ -173,11 +174,18 @@ async def _handle_get_server_docs(
             "update_server and retry"
         )
 
-    if tools and hasattr(app, "mcp_dispatch_docs"):
+    # Kept for later turns, and shown once: build_root_context puts what is
+    # kept in ACTIVE_SERVER_DOCS, and adding the block again doubled it
+    # (Microsoft 365's 187 tools are 128 KB a copy, 2026-12-01).
+    kept = bool(tools) and hasattr(app, "mcp_dispatch_docs")
+    if kept:
         app.mcp_dispatch_docs[server_id] = docs_block
 
     context = build_root_context(app, logger)
-    context += "\n" + docs_block
+    if not kept:
+        context += "\n" + docs_block
+    if tools and state != "revoked":
+        context += use_docs_now(server_id)
     response = await ask_llm(
         app, logger, context, tag="root-get-server-docs", mode="root"
     )
@@ -313,6 +321,8 @@ async def finish_install(
         error=tools_error,
         configurable_props=manifest.get("configurableProperties") or None,
     )
+    if tools:
+        context += use_docs_now(server_id)
     response = await ask_llm(
         app, logger, context, tag="root-install-result", mode="root"
     )
@@ -974,9 +984,10 @@ def _say_comment(app: Any, response: Any, action: str) -> None:
 
     It goes out like any reply (shown, saved, spoken in voice mode unless
     VOICE_SPEAK_COMMENTS is off), so the user is not left waiting in silence.
-    A respond already speaks for itself.
+    A respond already speaks for itself, and a turn for reminders that show
+    nothing new says nothing.
     """
-    if action == "respond" or not isinstance(response, dict):
+    if action == "respond" or not isinstance(response, dict) or turns.keeps_quiet():
         return
     comment = response.get("comment")
     if not isinstance(comment, str) or not comment.strip():
@@ -1031,7 +1042,7 @@ async def act_on_root_response(
     action = parsed["action"]
     logger.info(f"JARVIS: Root action='{action}'")
     if turns.may_only_speak():
-        # A reminder under the request's own approval card. Ending the request
+        # A signal under the request's own approval card. Ending the request
         # here would close the card the user has in front of them.
         if action not in ("respond", "wait"):
             logger.info(
@@ -1040,6 +1051,12 @@ async def act_on_root_response(
             )
             return
         parsed["goal_updates"] = []
+    if action == "respond" and turns.keeps_quiet():
+        logger.info(
+            "JARVIS: reply not shown: the reminders it answers show nothing new "
+            "(PROGRESS_MESSAGES is off)"
+        )
+        return
     if _checked_just_now(parsed, depth):
         logger.info(
             f"JARVIS: a second status check of goal [{parsed.get('goal_id')}] in a "
