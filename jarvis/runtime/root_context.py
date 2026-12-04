@@ -219,7 +219,7 @@ def now_line(now: Optional[datetime] = None) -> str:
     could not become the ISO dates a calendar tool takes, and a search for
     the date suggested installing a time server (2026-12-01).
     """
-    moment = (now or datetime.now()).astimezone()
+    moment = now if now is not None else datetime.now().astimezone()
     offset = moment.strftime("%z")
     offset = f"UTC{offset[:3]}:{offset[3:]}" if offset else ""
     zone = ", ".join(z for z in (_zone_name() or moment.tzname() or "", offset) if z)
