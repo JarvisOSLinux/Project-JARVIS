@@ -817,13 +817,16 @@ async def dispatch_execute_tasks(
     if await _serve_job_reads(app, logger, tasks, depth):
         return
 
-    active = app.goals.get_active_goals()
-    goal_id = active[-1].id if active else None
+    goal = turns.working_for(app)
+    goal_id = goal.id if goal else None
+
+    fingerprint = _batch_fingerprint(tasks)
+    if _already_asked(app, logger, tasks, fingerprint):
+        return
 
     # Per-goal repeat/progress guard (#205). This choke point sees every ROOT
     # dispatch; count identical (server, tool, params) dispatches within the
     # goal and stop before re-sending a tool that keeps returning nothing.
-    fingerprint = _batch_fingerprint(tasks)
     if goal_id:
         count = app.goals.record_dispatch(
             goal_id, fingerprint, delivers_input=_delivers_live_input(tasks)
@@ -862,6 +865,36 @@ async def dispatch_execute_tasks(
         # auth-error EXIT names only the server behind the failing task.
         app.goals.link_dispatch_servers(goal_id, pids, tasks)
     emit_activity(app, "Tasks dispatched; awaiting results…", kind="dispatch")
+
+
+def _already_asked(app: Any, logger: Logger, tasks: list, fingerprint: str) -> bool:
+    """True, and the user told so, when this batch is on a card still waiting.
+
+    In Yakup's test (2026-11-30) the same send_input "Y" showed on two cards
+    a few seconds apart, and the second one's turn ran while the user still had
+    the first in front of them. The batch is matched as the model sent it,
+    before any guard renamed a job.
+    """
+    confirmation = getattr(app, "confirmation", None)
+    waiting = confirmation.waiting_for(fingerprint) if confirmation else None
+    if waiting is None:
+        return False
+    steps = "; ".join(_step(t) for t in tasks)
+    text = f"Still waiting for your approval: {steps}."
+    logger.info(
+        f"JARVIS: not sent: the same batch waits on card {waiting['id']} for the user"
+    )
+    app.output_manager.handle_response({"output": text})
+    persist_assistant_turn(app, text)
+    return True
+
+
+def _step(task: Any) -> str:
+    """`send_input (jarvis-shell-mcp): Y⏎  (job u)`, as the card shows it."""
+    params = task.get("params") if isinstance(task, dict) else None
+    detail = action_events.tool_detail(params)
+    title = action_events.tool_title(task)
+    return f"{title}: {detail}" if detail else title
 
 
 # --- reading a running job --------------------------------------------------

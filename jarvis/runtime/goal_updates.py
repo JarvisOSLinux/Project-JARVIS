@@ -41,8 +41,8 @@ def open_while_sending(app: Any, updates: Any) -> list:
     no request to answer. The request ends in a later turn, once the
     results are in.
     """
-    active = app.goals.get_active_goals()
-    sending = active[-1].id if active else None
+    goal = turns.working_for(app)
+    sending = goal.id if goal else None
     if not isinstance(updates, list):
         return []
     return [

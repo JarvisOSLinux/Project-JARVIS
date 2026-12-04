@@ -496,40 +496,39 @@ async def _to_turn(
 
     A request whose approval card waits holds its signals until the user
     decides (`turns.hold`), so it cannot plan again and show another card.
+    Its plain reminders still get a turn, which may only wait or speak. A
+    request that ends while its signals wait for their turn gets one line per
+    task, like one that had ended when they came.
     """
     if not owning_goal or _ended(owning_goal):
         rest = _results_nobody_waits_for(app, logger, items)
         if rest and not owning_goal:
             await _answer_signals(app, logger, None, rest)
         return
-    reminders = [
-        i
-        for i in items
-        if str(i.signal.get("type") or "").upper() == "REMIND" and i.exit_data is None
-    ]
-    if len(reminders) == len(items) and turns.busy(app, owning_goal.id):
+    pids = [i.signal.get("pid") for i in items]
+    if all(map(_plain_reminder, items)) and turns.busy(app, owning_goal.id):
         logger.info(
-            f"JARVIS: Dropped a REMIND for pid(s) {[i.signal.get('pid') for i in items]}: "
-            f"a turn for goal [{owning_goal.id}] is running, and the next reminder "
-            "carries anything new"
+            f"JARVIS: Dropped a REMIND for pid(s) {pids}: a turn for goal "
+            f"[{owning_goal.id}] is running, and the next reminder carries anything new"
         )
         return
 
     async def answer(batch: list[_Arrived]) -> None:
-        if turns.card_waiting(app, owning_goal.id):
-            # A plain reminder is not kept: the next one carries anything new.
-            kept = [
-                i
-                for i in batch
-                if str(i.signal.get("type") or "").upper() != "REMIND"
-                or i.exit_data is not None
-            ]
-            turns.hold(app, owning_goal.id, kept)
-            logger.info(
-                f"JARVIS: holding {len(kept)} signal(s) of goal [{owning_goal.id}] "
-                "until the user decides on its approval card"
-            )
+        if _ended(owning_goal):
+            # Ended by the turn before this one, while these waited for theirs.
+            _results_nobody_waits_for(app, logger, batch)
             return
+        if turns.card_waiting(app, owning_goal.id):
+            results = [i for i in batch if not _plain_reminder(i)]
+            if results:
+                turns.hold(app, owning_goal.id, results)
+                logger.info(
+                    f"JARVIS: holding {len(results)} signal(s) of goal "
+                    f"[{owning_goal.id}] until the user decides on its approval card"
+                )
+            batch = [i for i in batch if _plain_reminder(i)]
+            if not batch:
+                return
         await _answer_signals(app, logger, owning_goal, batch)
 
     await turns.deliver(
@@ -539,6 +538,22 @@ async def _to_turn(
         items,
         answer,
         wait=_others_running(app, owning_goal, items),
+    )
+
+
+def _plain_reminder(item: _Arrived) -> bool:
+    """A REMIND that does not also carry its task's EXIT."""
+    kind = str(item.signal.get("type") or "").upper()
+    return kind == "REMIND" and item.exit_data is None
+
+
+def _card_note(asked: list[str]) -> str:
+    """What a reminder's turn is told while its request's card waits."""
+    return (
+        "\nAWAITING_APPROVAL: this request already waits for the user to approve "
+        f"{json.dumps(asked)}. Nothing of it is sent until they decide, so do not "
+        'ask again. Say nothing ({"action": "wait"}), or tell them in a sentence '
+        "what waits for them (respond)."
     )
 
 
@@ -629,7 +644,13 @@ async def _answer_signals(
     context += stop.stopped_note(app, getattr(owning_goal, "id", None))
     from .dispatch_flow import job_note
 
-    context += job_note(app, [i.signal for i in live])
+    # Read before the model answers: the user may decide meanwhile, and an
+    # answer written under the card must not send the same call again.
+    asked = turns.card_lines(app, getattr(owning_goal, "id", None))
+    if asked:
+        context += _card_note(asked)
+    else:
+        context += job_note(app, [i.signal for i in live])
     context += password_wait.popup_notes(
         app,
         [
@@ -654,7 +675,8 @@ async def _answer_signals(
             "newer reminder replaced it"
         )
         return
-    await app._act_on_root_response(response)
+    with turns.words_only(bool(asked)):
+        await app._act_on_root_response(response)
 
 
 async def on_dispatch_signal(app: Any, logger: Logger, signal: dict[str, Any]) -> None:

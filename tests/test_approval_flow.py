@@ -351,7 +351,7 @@ class TestOneCardAtATime:
         held = turns.take_held(app, goal.id)
         assert [i.signal["pid"] for i in held] == [3]
 
-    def test_a_plain_reminder_is_not_kept(self, flow):
+    def test_a_plain_reminder_gets_its_turn_and_is_not_kept(self, flow):
         app, goals, model = flow
         goal = goals.add_goal("update", chat_session="s1")
         goals.link_tasks(goal.id, [5])
@@ -364,7 +364,8 @@ class TestOneCardAtATime:
 
         asyncio.run(run())
         assert turns.take_held(app, goal.id) == []
-        assert model.contexts == []
+        (context,) = model.contexts
+        assert "AWAITING_APPROVAL" in context, "a turn that may only wait or speak"
 
     def test_a_request_that_ends_closes_its_card(self, flow):
         app, goals, _ = flow

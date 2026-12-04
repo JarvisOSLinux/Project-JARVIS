@@ -25,19 +25,43 @@ progressing…"). A request now has one lane:
   between had planned again, so one request showed nine cards, and
   approving the stale ones ran steps the model had moved past, a password
   popup each (2026-11-30). A request that ends closes its waiting cards
-  (`close_cards`), so approving one later cannot start it again.
+  (`close_cards`), so approving one later cannot start it again;
+- a turn's actions belong to its own request (`working_for`), not to the
+  newest one. With a wishlist question asked after a system update, every
+  update turn filed its card under the wishlist, never saw a card of its
+  own waiting, and showed another: three cards for one "Y" (2026-11-30).
+  Reminders of running tasks keep coming while a card waits. One of another
+  request gets its usual turn. One of the card's own request gets a turn
+  that may only wait or speak (`words_only`): the model may remind the user,
+  and cannot send anything or end the request under the card.
 """
 
 from __future__ import annotations
 
 import asyncio
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from logging import Logger
-from typing import Any, AsyncIterator, Awaitable, Callable, Dict, List, Optional
+from typing import (
+    Any,
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Dict,
+    Iterator,
+    List,
+    Optional,
+)
 
 # How long a signal waits for the request's other tasks before its turn.
 COALESCE_SECONDS = 1.0
+
+# The request whose turn runs, in the task that runs it.
+_TURN_FOR: ContextVar[Optional[str]] = ContextVar("jarvis_turn_for", default=None)
+
+# Whether the turn that runs may only wait or speak (a reminder under a card).
+_WORDS_ONLY: ContextVar[bool] = ContextVar("jarvis_words_only", default=False)
 
 
 @dataclass
@@ -105,11 +129,24 @@ async def turn(app: Any, goal_id: Optional[str]) -> AsyncIterator[None]:
         yield
         return
     lane = _lane(app, goal_id)
+    token = _TURN_FOR.set(goal_id)
     try:
         async with lane.lock:
             yield
     finally:
+        _TURN_FOR.reset(token)
         _release(app, goal_id, lane)
+
+
+def working_for(app: Any) -> Any:
+    """The open request a turn's actions belong to: its own, else the newest."""
+    goals = getattr(app, "goals", None)
+    active = goals.get_active_goals() if goals is not None else []
+    goal_id = _TURN_FOR.get()
+    for goal in active:
+        if goal.id == goal_id:
+            return goal
+    return active[-1] if active else None
 
 
 async def deliver(
@@ -143,10 +180,13 @@ async def deliver(
         while lane.pending:
             async with lane.lock:
                 batch, lane.pending = lane.pending, []
+                token = _TURN_FOR.set(goal_id)
                 try:
                     await answer(batch)
                 except Exception as e:  # one failed turn must not strand the rest
                     logger.error(f"JARVIS: a signal turn failed: {e}", exc_info=e)
+                finally:
+                    _TURN_FOR.reset(token)
     finally:
         lane.draining = False
         lane.pending = []
@@ -162,6 +202,33 @@ def card_waiting(app: Any, goal_id: Optional[str]) -> bool:
     if not goal_id or confirmation is None:
         return False
     return any(p.get("session_id") == goal_id for p in confirmation.list_pending())
+
+
+def card_lines(app: Any, goal_id: Optional[str]) -> List[str]:
+    """What the request's waiting cards ask, one line per call."""
+    confirmation = getattr(app, "confirmation", None)
+    if not goal_id or confirmation is None:
+        return []
+    return [
+        line
+        for p in confirmation.list_pending()
+        if p.get("session_id") == goal_id
+        for line in p.get("tool_lines") or p.get("tool_names") or []
+    ]
+
+
+@contextmanager
+def words_only(on: bool) -> Iterator[None]:
+    """While on, the turn's model may only wait or speak."""
+    token = _WORDS_ONLY.set(on)
+    try:
+        yield
+    finally:
+        _WORDS_ONLY.reset(token)
+
+
+def may_only_speak() -> bool:
+    return _WORDS_ONLY.get()
 
 
 def _held(app: Any) -> Dict[str, List[Any]]:
