@@ -68,6 +68,13 @@ SETTINGS: Tuple[Setting, ...] = (
         hint="Linux. Off: root commands ask with polkit's dialog on this computer",
     ),
     Setting(
+        "PROGRESS_MESSAGES",
+        "Messages while a task runs, even with nothing new",
+        "Chat",
+        "bool",
+        hint="Off: JARVIS speaks during a task only when its output changes",
+    ),
+    Setting(
         "OUTPUT_MODE",
         "Replies",
         "Voice",

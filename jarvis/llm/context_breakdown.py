@@ -52,6 +52,7 @@ _PART_OF_LABEL = {
     "HELD_OUTPUT": "Task results",
     "JOB_OUTPUT": "Task results",
     "FAILED_CALL": "Task results",
+    "LATE_APPROVAL": "Task results",
     "ACTIONS_IN_THIS_CHAT": "Actions in this chat",
     "CONVERSATION_SUMMARY": "Conversation summary",
     "NEW INPUT": "Your message",
@@ -80,6 +81,9 @@ for _label in (
     "USER_DENIAL",
     "NO_ANSWER",
     "NOTE",
+    "NOW",
+    "AWAITING_APPROVAL",
+    "NOTHING_NEW",
 ):
     _PART_OF_LABEL[_label] = "Other"
 

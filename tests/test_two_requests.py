@@ -338,20 +338,24 @@ class TestRemindersWhileACardWaits:
         asyncio.run(run())
         assert calls == [update.id]
 
-    def test_a_result_in_the_same_batch_is_held(self, two, model):
+    def test_a_result_under_the_card_is_told_and_sends_nothing(
+        self, two, model, monkeypatch
+    ):
         app, update, _ = two
         _real_acts(app)
+        calls = _sent(monkeypatch)
         app.goals.link_tasks(update.id, [2])
-        model.reply = {"action": "wait"}
+        model.reply = {"action": "dispatch", "tasks": [_OTHER_YES]}
 
         async def run():
             await _card(app, update.id)
             await asyncio.gather(_signal(app, _remind()), _signal(app, _exit(2)))
 
         asyncio.run(run())
-        (context,) = model.contexts
-        assert "200 done" not in context
-        assert [i.signal["pid"] for i in turns.take_held(app, update.id)] == [2]
+        assert "200 done" in "".join(model.contexts)
+        assert all("AWAITING_APPROVAL" in c for c in model.contexts)
+        assert calls == []
+        assert len(app.confirmation.list_pending()) == 1
 
     def test_a_card_in_another_chat_changes_nothing(self, two, model):
         app, _, _ = two
@@ -556,3 +560,278 @@ class TestStatusTwiceInARow:
             ]
 
         assert contextvars.copy_context().run(steps) == [False, False, False, True]
+
+
+# --- a task that ends while its card waits ----------------------------------------
+
+
+def _decided(app, monkeypatch, approved, pid=2):
+    """The user answers the card; an approved call is sent as task `pid`."""
+    monkeypatch.setattr(dispatch_flow, "refuse_approved", AsyncMock(return_value=""))
+    monkeypatch.setattr(root_handlers, "broadcast_to_gui_clients", AsyncMock())
+    app.dispatch.send_tasks = AsyncMock(
+        return_value={"signals": [{"type": "INIT", "pid": pid}]}
+    )
+    app.dispatch.get_server_manifest = AsyncMock(return_value={})
+    return root_handlers.on_confirmation_response(
+        app, _LOG, {"id": "c1", "approved": approved}
+    )
+
+
+def _ended_job(pid=1):
+    return {
+        "type": "EXIT",
+        "pid": pid,
+        "data": "500 pacman: signal: killed",
+        "timestamp": f"e{pid}",
+    }
+
+
+def _no_job(pid=2):
+    return {
+        "type": "EXIT",
+        "pid": pid,
+        "data": "500 No running job named pacman-Syu-d903",
+        "timestamp": f"e{pid}",
+    }
+
+
+@pytest.mark.unit
+class TestATaskEndsWhileItsCardWaits:
+    """Yakup, 2026-12-01: "Let them fail … and notify Jarvis, even if the
+    command was approved", and end by asking the user, not with a card."""
+
+    @pytest.fixture(autouse=True)
+    def _quiet(self, monkeypatch):
+        monkeypatch.setattr(root_actions, "emit_activity", lambda *a, **k: None)
+        monkeypatch.setattr(
+            root_actions, "persist_assistant_turn", lambda *a, **k: None
+        )
+
+    def test_the_model_hears_of_it_at_once(self, two, model):
+        app, update, _ = two
+        _real_acts(app)
+        model.reply = {"action": "respond", "output": "pacman stopped first."}
+
+        async def run():
+            await _card(app, update.id)
+            await _signal(app, _ended_job())
+
+        asyncio.run(run())
+        (context,) = model.contexts
+        assert "signal: killed" in context and "AWAITING_APPROVAL" in context
+        assert app.output_manager.said == ["pacman stopped first."]
+        assert len(app.confirmation.list_pending()) == 1, "the card stays"
+
+    def test_the_approved_call_fails_and_the_model_is_told_why(
+        self, two, model, monkeypatch
+    ):
+        app, update, _ = two
+        _real_acts(app)
+        app._pid_tools = {1: (_SHELL, "run_job")}
+        model.reply = {"action": "wait"}
+
+        async def run():
+            await _card(app, update.id)
+            await _signal(app, _ended_job())
+            await _decided(app, monkeypatch, approved=True)
+            await _signal(app, _no_job())
+
+        asyncio.run(run())
+        app.dispatch.send_tasks.assert_awaited_once()
+        last = model.contexts[-1]
+        note = last.split("LATE_APPROVAL: ", 1)[1]
+        assert note.startswith(f"send_input ({_SHELL}) ran when the user approved")
+        assert f"run_job ({_SHELL}) had ended" in note
+        assert "complete the request with that question" in note
+        assert "FAILED_CALL" not in last
+
+    def test_a_failure_with_nothing_ended_gets_the_usual_note(
+        self, two, model, monkeypatch
+    ):
+        app, update, _ = two
+        _real_acts(app)
+        model.reply = {"action": "wait"}
+
+        async def run():
+            await _card(app, update.id)
+            await _decided(app, monkeypatch, approved=True)
+            await _signal(app, _no_job())
+
+        asyncio.run(run())
+        assert "FAILED_CALL" in model.contexts[-1]
+        assert "LATE_APPROVAL" not in model.contexts[-1]
+
+    def test_a_call_that_works_needs_no_note(self, two, model, monkeypatch):
+        app, update, _ = two
+        _real_acts(app)
+        model.reply = {"action": "wait"}
+
+        async def run():
+            await _card(app, update.id)
+            await _signal(app, _ended_job())
+            await _decided(app, monkeypatch, approved=True)
+            await _signal(app, _exit(2))
+
+        asyncio.run(run())
+        assert len(model.contexts) == 2, "under the card, then the call's result"
+        assert "200 done" in model.contexts[-1]
+        assert "LATE_APPROVAL" not in model.contexts[-1]
+        assert turns.take_approved_after(app, 2) == [], "a later task 2 is not late"
+
+    def test_a_refusal_forgets_what_ended(self, two, model, monkeypatch):
+        app, update, _ = two
+        _real_acts(app)
+        model.reply = {"action": "wait"}
+
+        async def run():
+            await _card(app, update.id)
+            await _signal(app, _ended_job())
+            await _decided(app, monkeypatch, approved=False)
+
+        asyncio.run(run())
+        app.dispatch.send_tasks.assert_not_awaited()
+        assert "USER_DENIAL" in model.contexts[-1]
+        assert turns.take_ended_under_card(app, update.id) == []
+
+
+# --- reminders that show nothing new ------------------------------------------------
+
+
+def _tail(text, at="r1", seconds=60, pid=1):
+    nonce = "ab12"
+    return {
+        "type": "REMIND",
+        "pid": pid,
+        "data": f"Running for {seconds}s [hash={nonce}] <{nonce}>{text}</{nonce}>",
+        "timestamp": at,
+    }
+
+
+_SYNCING = ":: Synchronizing package databases..."
+_ASKS = ":: Proceed with installation? [Y/n]"
+
+
+@pytest.mark.unit
+class TestQuietReminders:
+    """Yakup's system update (2026-12-01): a reminder hits, nothing yet,
+    JARVIS stays quiet; one shows the "[Y/n]", and it asks with a card."""
+
+    @pytest.fixture(autouse=True)
+    def _quiet(self, monkeypatch):
+        monkeypatch.setattr(root_actions, "emit_activity", lambda *a, **k: None)
+        monkeypatch.setattr(
+            root_actions, "persist_assistant_turn", lambda *a, **k: None
+        )
+        monkeypatch.setattr(Config, "PROGRESS_MESSAGES", False)
+
+    def _run(self, app, *signals):
+        async def run():
+            for sig in signals:
+                await _signal(app, sig)
+
+        asyncio.run(run())
+
+    def test_a_reminder_with_nothing_new_says_nothing(self, two, model):
+        app, _, _ = two
+        _real_acts(app)
+        model.reply = {"action": "respond", "output": "Still updating."}
+        self._run(app, _tail(_SYNCING), _tail(_SYNCING, "r2", 90))
+        assert len(model.contexts) == 2, "it still looks"
+        assert "NOTHING_NEW" not in model.contexts[0]
+        assert "NOTHING_NEW" in model.contexts[1]
+        assert app.output_manager.said == ["Still updating."]
+
+    def test_new_output_may_be_told(self, two, model):
+        app, _, _ = two
+        _real_acts(app)
+        model.reply = {"action": "respond", "output": "It is downloading."}
+        self._run(app, _tail(_SYNCING), _tail(_SYNCING + "\nDownloading…", "r2"))
+        assert "NOTHING_NEW" not in model.contexts[1]
+        assert app.output_manager.said == ["It is downloading."] * 2
+
+    def test_the_setting_lets_it_speak_every_time(self, two, model, monkeypatch):
+        app, _, _ = two
+        _real_acts(app)
+        monkeypatch.setattr(Config, "PROGRESS_MESSAGES", True)
+        model.reply = {"action": "respond", "output": "Still updating."}
+        self._run(app, _tail(_SYNCING), _tail(_SYNCING, "r2"))
+        assert "NOTHING_NEW" not in model.contexts[1]
+        assert app.output_manager.said == ["Still updating."] * 2
+
+    def test_it_may_still_act(self, two, model, monkeypatch):
+        app, update, _ = two
+        _real_acts(app)
+        calls = _sent(monkeypatch)
+        self._run(app, _tail(_ASKS))
+        model.reply = {"action": "dispatch", "tasks": [_YES]}
+        self._run(app, _tail(_ASKS, "r2"))
+        assert "NOTHING_NEW" in model.contexts[1]
+        assert calls == [update.id]
+
+    def test_a_comment_says_nothing_either(self, two, model, monkeypatch):
+        app, update, _ = two
+        _real_acts(app)
+        handled = AsyncMock()
+        monkeypatch.setattr(root_actions, "_handle_status", handled)
+        model.reply = {
+            "action": "status",
+            "goal_id": update.id,
+            "comment": "Let me check on it.",
+        }
+        self._run(app, _tail(_SYNCING), _tail(_SYNCING, "r2"))
+        assert handled.await_count == 2
+        assert app.output_manager.said == ["Let me check on it."]
+
+    def test_a_card_that_appears_is_news(self, two, model):
+        app, update, _ = two
+        _real_acts(app)
+        model.reply = {"action": "respond", "output": "It waits for your Y."}
+
+        async def run():
+            await _signal(app, _tail(_ASKS))
+            await _card(app, update.id)
+            await _signal(app, _tail(_ASKS, "r2"))
+            await _signal(app, _tail(_ASKS, "r3"))
+
+        asyncio.run(run())
+        assert ["NOTHING_NEW" in c for c in model.contexts] == [False, False, True]
+        assert app.output_manager.said == ["It waits for your Y."] * 2
+
+    def test_a_password_popup_is_news(self, two, model, monkeypatch):
+        app, _, _ = two
+        _real_acts(app)
+        waiting = []
+        monkeypatch.setattr(
+            root_handlers.password_wait,
+            "popup_notes",
+            lambda app, pids: "\nWAITING_FOR_PASSWORD: the popup" if waiting else "",
+        )
+        model.reply = {"action": "respond", "output": "Type your password."}
+        self._run(app, _tail(_SYNCING))
+        waiting.append(1)
+        self._run(app, _tail(_SYNCING, "r2"))
+        assert "NOTHING_NEW" not in model.contexts[1]
+        assert len(app.output_manager.said) == 2
+
+    def test_a_result_is_always_news(self, two, model):
+        app, _, _ = two
+        _real_acts(app)
+        model.reply = {"action": "respond", "output": "It timed out."}
+        timeout = {"type": "TIMEOUT", "pid": 1, "data": "done", "timestamp": "t1"}
+        self._run(app, _tail("done"), _tail("done", "r2"), timeout)
+        assert "NOTHING_NEW" not in model.contexts[2]
+        assert app.output_manager.said == ["It timed out."] * 2
+
+    def test_another_task_has_its_own_news(self, two, model):
+        app, update, _ = two
+        _real_acts(app)
+        app.goals.link_tasks(update.id, [2])
+        model.reply = {"action": "respond", "output": "Still going."}
+        self._run(
+            app,
+            _tail(_SYNCING),
+            _tail("building", "r2", pid=2),
+            _tail(_SYNCING, "r3"),
+        )
+        assert ["NOTHING_NEW" in c for c in model.contexts] == [False, False, True]

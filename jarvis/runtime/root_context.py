@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import secrets
 import time
+from datetime import datetime
 from logging import Logger
 from typing import Any, Dict, List, Optional, Sequence
 
@@ -200,6 +202,32 @@ def _with_cards(app: Any, goals: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     return goals
 
 
+def _zone_name() -> str:
+    """The local time zone's name (America/Los_Angeles), or "" when unknown."""
+    zone = os.environ.get("TZ", "").lstrip(":")
+    if zone and not zone.startswith("/"):
+        return zone
+    target = os.path.realpath(zone or "/etc/localtime")
+    _, found, name = target.partition("/zoneinfo/")
+    return name if found else ""
+
+
+def now_line(now: Optional[datetime] = None) -> str:
+    """Today's date, time and time zone, on every turn.
+
+    Nothing gave the model the date, so "what do I have today and next week?"
+    could not become the ISO dates a calendar tool takes, and a search for
+    the date suggested installing a time server (2026-12-01).
+    """
+    moment = (now or datetime.now()).astimezone()
+    offset = moment.strftime("%z")
+    offset = f"UTC{offset[:3]}:{offset[3:]}" if offset else ""
+    zone = ", ".join(z for z in (_zone_name() or moment.tzname() or "", offset) if z)
+    return f"NOW: {moment.strftime('%A %Y-%m-%d %H:%M')}" + (
+        f" ({zone})" if zone else ""
+    )
+
+
 def build_root_context(
     app: Any,
     logger: Logger,
@@ -210,7 +238,7 @@ def build_root_context(
 ) -> str:
     """This turn's message to ROOT. `attached` is attachments.describe() of
     `attached_files`, the files sent with `new_input`."""
-    parts = []
+    parts = [now_line()]
 
     # Standing constraints — injected unconditionally (not gated on new_input) so
     # the LLM always knows why certain dispatches will be mechanically refused (#214).
@@ -463,5 +491,15 @@ def format_server_docs(
                 line += f"\n    params: {{{', '.join(param_parts)}}}"
         lines.append(line)
 
-    lines.append(f"\nNow output a dispatch action using tools from {server_id}.")
     return "\n".join(lines)
+
+
+def use_docs_now(server_id: str) -> str:
+    """The order to dispatch, for the one turn that has just read the docs.
+
+    It was the last line of every SERVER_DOCS block, and the block stays in
+    ACTIVE_SERVER_DOCS for later turns: a wishlist question asked while the
+    system update ran read "Now output a dispatch action using tools from
+    jarvis-shell-system-mcp" first (2026-12-01).
+    """
+    return f"\nNow output a dispatch action using tools from {server_id}."
