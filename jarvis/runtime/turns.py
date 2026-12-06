@@ -1,14 +1,30 @@
-"""One model turn at a time per request (#284).
+"""One model turn at a time (#284; for every request since 2026-12-06).
 
 Every dispatch signal was its own turn, and turns only queued for the model,
 each with the context it built on arrival. Two tasks of one request that ended
 together got two answers, the first saying the other was still running; and a
 reminder that came in while JARVIS was answering the request answered again,
 nine seconds later ("System update is in progress…", then "System update
-progressing…"). A request now has one lane:
+progressing…"). A request then got a lane of its own, and lanes of different
+requests ran side by side. Their model calls still went one at a time, so one
+request's turn stepped in between two steps of another's, and the model's
+history, which every request shares, read as one conversation: in Yakup's
+Test A (2026-12-06) the system update's turn for its send_input result came
+in between the first and second step of "Do I have anything on my outlook
+for today?", went on searching for Outlook itself, and filed the calendar
+calls under the update; the Outlook request never ended, and the update's
+messages told the calendar. Now:
 
-- a turn for the request (the user's message, a confirmation answered, a
-  setup finished, its tasks' signals) holds the lane, and another waits;
+- one turn runs at a time, from its first model call to its last, as in one
+  Claude conversation (`_turn_lock`); a turn for a request (the user's
+  message, a confirmation answered, a setup finished, its tasks' signals)
+  waits for the one running, whichever request that is. The model's calls
+  were one at a time already, so nothing is slower; what changes is that
+  another turn no longer steps in between;
+- a reply written while news for its request came in is held, and the turn
+  that answers the news gets it (`hold_draft`, `take_draft`): Test A showed
+  "the y is queued" after it had gone through, and "I need that sign-in
+  result" after it had come;
 - signals that come in while the lane is busy are answered together, in one
   turn, once it is free; while other tasks of the request still run, a
   signal waits a moment first, so tasks that end together answer once;
@@ -68,12 +84,22 @@ _WORDS_ONLY: ContextVar[bool] = ContextVar("jarvis_words_only", default=False)
 # Whether the turn that runs answers reminders that show nothing new.
 _NOTHING_NEW: ContextVar[bool] = ContextVar("jarvis_nothing_new", default=False)
 
+# The news count of the turn's request when its latest model call began.
+_NEWS_AT_CALL: ContextVar[Optional[int]] = ContextVar(
+    "jarvis_news_at_call", default=None
+)
+
+# Whether the turn that runs was handed a held reply (it is not held again).
+_CARRYING: ContextVar[bool] = ContextVar("jarvis_carrying", default=False)
+
 
 @dataclass
 class _Lane:
-    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     pending: List[Any] = field(default_factory=list)
     draining: bool = False
+    turns: int = 0  # turns of the request waiting for the turn or running
+    running: bool = False
+    news: int = 0  # signals queued for a turn, ever
 
 
 def _lanes(app: Any) -> Dict[str, _Lane]:
@@ -89,20 +115,41 @@ def _lane(app: Any, goal_id: str) -> _Lane:
 
 def _release(app: Any, goal_id: str, lane: _Lane) -> None:
     """Forget an idle lane, so finished requests leave nothing behind."""
-    if lane.draining or lane.pending or lane.lock.locked():
+    if lane.draining or lane.pending or lane.turns:
         return
     if _lanes(app).get(goal_id) is lane:
         del _lanes(app)[goal_id]
+    _drafts(app).pop(goal_id, None)
+
+
+def _turn_lock(app: Any) -> asyncio.Lock:
+    lock = getattr(app, "_turn_lock", None)
+    if lock is None:
+        lock = app._turn_lock = asyncio.Lock()
+    return lock
+
+
+@asynccontextmanager
+async def _the_turn(app: Any, goal_id: str, lane: _Lane) -> AsyncIterator[None]:
+    """Hold the one turn for the request."""
+    async with _turn_lock(app):
+        lane.running = True
+        token = _TURN_FOR.set(goal_id)
+        try:
+            yield
+        finally:
+            _TURN_FOR.reset(token)
+            lane.running = False
 
 
 def busy(app: Any, goal_id: Optional[str]) -> bool:
     """True while a turn for the request runs."""
     lane = _lanes(app).get(goal_id) if goal_id else None
-    return lane is not None and lane.lock.locked()
+    return lane is not None and lane.running
 
 
 def active(app: Any, goal_id: Optional[str]) -> bool:
-    """True while the request has a turn running or signals waiting for one."""
+    """True while the request has a turn running or waiting, or signals waiting."""
     return bool(goal_id) and goal_id in _lanes(app)
 
 
@@ -131,17 +178,17 @@ def forget(app: Any, pids: Any) -> None:
 
 @asynccontextmanager
 async def turn(app: Any, goal_id: Optional[str]) -> AsyncIterator[None]:
-    """Hold the request's lane for one turn."""
+    """Run one turn for the request, once the turn running has ended."""
     if not goal_id:
         yield
         return
     lane = _lane(app, goal_id)
-    token = _TURN_FOR.set(goal_id)
+    lane.turns += 1
     try:
-        async with lane.lock:
+        async with _the_turn(app, goal_id, lane):
             yield
     finally:
-        _TURN_FOR.reset(token)
+        lane.turns -= 1
         _release(app, goal_id, lane)
 
 
@@ -177,6 +224,7 @@ async def deliver(
 
     lane = _lane(app, goal_id)
     lane.pending.extend(items)
+    lane.news += 1
     if lane.draining:
         return
     lane.draining = True
@@ -185,19 +233,96 @@ async def deliver(
         if wait:
             await asyncio.sleep(COALESCE_SECONDS)
         while lane.pending:
-            async with lane.lock:
+            async with _the_turn(app, goal_id, lane):
                 batch, lane.pending = lane.pending, []
-                token = _TURN_FOR.set(goal_id)
                 try:
                     await answer(batch)
                 except Exception as e:  # one failed turn must not strand the rest
                     logger.error(f"JARVIS: a signal turn failed: {e}", exc_info=e)
-                finally:
-                    _TURN_FOR.reset(token)
+        # The news a held reply waited for was dropped unanswered (a result
+        # the model had already read): nothing newer stands against it.
+        _show_held(app, logger, goal_id)
     finally:
         lane.draining = False
         lane.pending = []
         _release(app, goal_id, lane)
+
+
+# --- a reply written while news for its request came in -----------------------
+
+
+@dataclass
+class _Draft:
+    output: str
+    goal_updates: List[Any]
+
+
+def _drafts(app: Any) -> Dict[str, _Draft]:
+    drafts = getattr(app, "_held_drafts", None)
+    if drafts is None:
+        drafts = app._held_drafts = {}
+    return drafts
+
+
+def model_called(app: Any) -> None:
+    """A model call of the running turn begins: news after this is news to it."""
+    goal_id = _TURN_FOR.get()
+    lane = _lanes(app).get(goal_id) if goal_id else None
+    _NEWS_AT_CALL.set(lane.news if lane is not None else None)
+
+
+def news_while_writing(app: Any) -> bool:
+    """True when news for the turn's request was queued during its last call.
+
+    Only news queued for a turn counts: that turn is sure to come, after this
+    one, and answers with the held reply. A plain reminder dropped while the
+    request's turn runs is not such news.
+    """
+    goal_id = _TURN_FOR.get()
+    lane = _lanes(app).get(goal_id) if goal_id else None
+    seen = _NEWS_AT_CALL.get()
+    return (
+        lane is not None
+        and seen is not None
+        and lane.news > seen
+        and not _CARRYING.get()
+    )
+
+
+def hold_draft(app: Any, output: str, goal_updates: List[Any]) -> None:
+    """Keep the turn's reply for the turn that answers the news."""
+    goal_id = _TURN_FOR.get()
+    if goal_id:
+        _drafts(app)[goal_id] = _Draft(output, list(goal_updates or []))
+
+
+def take_draft(app: Any, goal_id: Optional[str]) -> Optional[str]:
+    """The request's held reply, once."""
+    draft = _drafts(app).pop(goal_id, None) if goal_id else None
+    return draft.output if draft is not None else None
+
+
+@contextmanager
+def carrying(on: bool) -> Iterator[None]:
+    """While on, the turn was handed a held reply, and its own is not held."""
+    token = _CARRYING.set(on)
+    try:
+        yield
+    finally:
+        _CARRYING.reset(token)
+
+
+def _show_held(app: Any, logger: Logger, goal_id: str) -> None:
+    from .root_actions import show_reply
+
+    draft = _drafts(app).pop(goal_id, None)
+    if draft is None:
+        return
+    logger.info(
+        f"JARVIS: showing the reply held for goal [{goal_id}]: the news it "
+        "waited for needed no turn"
+    )
+    show_reply(app, logger, draft.output, draft.goal_updates)
 
 
 # --- a request waiting on the user's approval ---------------------------------

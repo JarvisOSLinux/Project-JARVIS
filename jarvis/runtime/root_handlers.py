@@ -356,6 +356,7 @@ def _note_signal(
         _reminders_shown(app).pop(pid, None)
         _quiet_checks(app).pop(pid, None)
         _unread(app).discard(pid)
+        _spoke_when_quiet(app).discard(pid)
         return lambda: False
     if kind != "REMIND" or pid is None:
         return lambda: False
@@ -630,6 +631,36 @@ def _news_now(app: Any, pids: list) -> None:
             now + QUIET_CHECK_FIRST_SECONDS,
             QUIET_CHECK_FIRST_SECONDS,
         )
+        _spoke_when_quiet(app).discard(pid)
+
+
+def _spoke_when_quiet(app: Any) -> set:
+    """PIDs whose job went quiet and was told of since its last news."""
+    spoke = getattr(app, "_spoke_when_quiet", None)
+    if spoke is None:
+        spoke = app._spoke_when_quiet = set()
+    return spoke
+
+
+def _may_speak(app: Any, pids: list, nothing_new: bool, asked: list[str]) -> bool:
+    """Whether a reminder turn's reply is shown with PROGRESS_MESSAGES off.
+
+    In Yakup's Test A (2026-12-06) pacman's progress bars changed at every
+    reminder, so each one was news, and the update said "87 of 202", then
+    "finished upgrading … running post-transaction hooks", then more, six
+    messages after the "y" where one was wanted. A job still printing is
+    working: its reply is not shown. One that has gone quiet may be waiting
+    on something, so it is told once, until it prints again; not when a card
+    or the password popup already asks the user, which say it themselves.
+    The model is asked either way and may act.
+    """
+    if not nothing_new or asked or password_wait.popup_notes(app, pids):
+        return False
+    spoke = _spoke_when_quiet(app)
+    if all(pid in spoke for pid in pids):
+        return False
+    spoke.update(pids)
+    return True
 
 
 def _card_note(asked: list[str]) -> str:
@@ -703,6 +734,12 @@ async def _answer_signals(
         return
     if not nothing_new:
         _news_now(app, [i.signal.get("pid") for i in live if _plain_reminder(i)])
+    hide = (
+        all(_plain_reminder(i) for i in live)
+        and not Config.PROGRESS_MESSAGES
+        and not _may_speak(app, pids, nothing_new, asked)
+    )
+    draft = turns.take_draft(app, goal_id)
     one = live[0] if len(live) == 1 else None
     outcomes = [i.outcome for i in live]
 
@@ -801,11 +838,31 @@ async def _answer_signals(
             if str(i.signal.get("type") or "").upper() == "REMIND"
         ],
     )
-    if quiet:
+    if quiet and hide:
         context += (
             "\nNOTHING_NEW: these reminders show what the last ones did. Say "
             'nothing ({"action": "wait"}) unless something needs doing; a message '
             "would not be shown."
+        )
+    elif quiet:
+        context += (
+            "\nGONE_QUIET: the job has printed nothing since the last reminder. If "
+            "it waits on something, tell the user in a sentence what it waits on; "
+            'otherwise say nothing ({"action": "wait"}).'
+        )
+    elif hide:
+        context += (
+            "\nPROGRESS: the job is still working. A message would not be shown, "
+            "since progress messages are off: act only if something needs doing "
+            '(a question in the output is answered with a card), else {"action": '
+            '"wait"}.'
+        )
+    if draft:
+        context += (
+            f"\nDRAFT_NOT_SENT: your reply {json.dumps(draft)} was not shown: "
+            "what is above came in while you wrote it. Say what is true now "
+            "(respond), keeping what still holds, or carry on with the request "
+            "if it is not done."
         )
 
     response = await ask_llm(
@@ -836,9 +893,18 @@ async def _answer_signals(
                     "the user was told the first time"
                 )
                 return
+            hide = False
+        else:
+            # A quiet check stays quiet, and the next one may still speak.
+            hide = True
+            _spoke_when_quiet(app).difference_update(pids)
     else:
         _unread(app).difference_update(pids)
-    with turns.words_only(bool(asked)), turns.nothing_new(quiet):
+    with (
+        turns.words_only(bool(asked)),
+        turns.nothing_new(hide),
+        turns.carrying(draft is not None),
+    ):
         await app._act_on_root_response(response)
 
 

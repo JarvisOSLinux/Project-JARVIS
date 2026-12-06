@@ -16,7 +16,7 @@ from ..core.setup_queue import (
 )
 from ..core.skill_store import delete_skill, save_skill
 from . import action_events, stop, turns
-from .goal_updates import apply_goal_updates, open_while_sending
+from .goal_updates import apply_goal_updates, open_while_sending, without_ids
 from .llm_bridge import ask_llm
 from .output_hooks import emit_activity, get_embeddings, persist_assistant_turn
 from .password_wait import awaiting_password, popup_notes, waiting_note
@@ -990,11 +990,26 @@ def _say_comment(app: Any, response: Any, action: str) -> None:
     comment = response.get("comment")
     if not isinstance(comment, str) or not comment.strip():
         return
-    text = " ".join(comment.split())
+    text = without_ids(app, " ".join(comment.split()))
     if len(text) > COMMENT_MAX_CHARS:
         text = text[: COMMENT_MAX_CHARS - 1] + "…"
     app.output_manager.handle_response({"output": text, "comment": True})
     persist_assistant_turn(app, text, comment=True)
+
+
+def show_reply(app: Any, logger: Logger, output: str, goal_updates: Any) -> None:
+    """Show and keep the model's reply, and apply the goal updates it carries."""
+    ended = apply_goal_updates(app, goal_updates or [], tell=False)
+    app.output_manager.handle_response({"output": output})
+    persist_assistant_turn(app, output)
+    stop.tell_left_running(app, ended)
+    if hasattr(app, "mcp_dispatch_docs"):
+        app.mcp_dispatch_docs.clear()
+    dismissed = app.goals.dismiss_completed()
+    if dismissed:
+        logger.info(f"JARVIS: Dismissed {len(dismissed)} completed goal(s)")
+    if Config.RESET_HISTORY_AFTER_RESPONSE:
+        app.llm.reset_history()
 
 
 async def act_on_root_response(
@@ -1051,8 +1066,8 @@ async def act_on_root_response(
         parsed["goal_updates"] = []
     if action == "respond" and turns.keeps_quiet():
         logger.info(
-            "JARVIS: reply not shown: the reminders it answers show nothing new "
-            "(PROGRESS_MESSAGES is off)"
+            "JARVIS: reply not shown: a reminder turn with PROGRESS_MESSAGES off "
+            "speaks only once its job has gone quiet"
         )
         return
     if _checked_just_now(parsed, depth):
@@ -1125,17 +1140,15 @@ async def act_on_root_response(
             )
             await app._act_on_root_response(retry_response, depth + 1)
             return
-        ended = apply_goal_updates(app, parsed.get("goal_updates", []), tell=False)
-        app.output_manager.handle_response({"output": output})
-        persist_assistant_turn(app, output)
-        stop.tell_left_running(app, ended)
-        if hasattr(app, "mcp_dispatch_docs"):
-            app.mcp_dispatch_docs.clear()
-        dismissed = app.goals.dismiss_completed()
-        if dismissed:
-            logger.info(f"JARVIS: Dismissed {len(dismissed)} completed goal(s)")
-        if Config.RESET_HISTORY_AFTER_RESPONSE:
-            app.llm.reset_history()
+        output = without_ids(app, output)
+        if turns.news_while_writing(app):
+            turns.hold_draft(app, output, parsed.get("goal_updates", []))
+            logger.info(
+                "JARVIS: reply held: news for its request came in while it was "
+                "written; the turn for that news answers with it"
+            )
+            return
+        show_reply(app, logger, output, parsed.get("goal_updates", []))
 
     elif action == "dispatch":
         if "tasks" in parsed:

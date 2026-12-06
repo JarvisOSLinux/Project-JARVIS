@@ -36,6 +36,13 @@ from ..core.system_info import SystemInfo
 
 logger = get_logger(__name__)
 
+# Evicted messages are summarized this many at a time. One exchange left the
+# window on every model call, and each was a summary call of its own: 29 on
+# top of 33 in Yakup's Test A (2026-12-06), half the provider's load while it
+# answered 429. Until a batch is full they show briefly after the summary.
+SUMMARY_BATCH_MESSAGES = 8
+_UNSUMMARIZED_CHARS = 200
+
 # Default rolling summary prompt — asks the LLM to compress evicted messages
 _SUMMARIZE_PROMPT = """\
 Summarize the following conversation exchanges into a brief paragraph. \
@@ -92,6 +99,7 @@ class ContextManager:
 
         # Tier 2: Rolling summary of evicted conversations
         self._rolling_summary: str = ""
+        self._unsummarized: List[Dict[str, str]] = []
 
         # Full exchange history (before trimming) for summarization
         self._all_exchanges: List[Dict[str, str]] = []
@@ -130,10 +138,11 @@ class ContextManager:
         system_parts = [self._system_prompt, users_section()]
 
         # Tier 2: Inject rolling summary
-        if self._rolling_summary:
+        warm = self._warm_text()
+        if warm:
             system_parts.append(
                 f"\n--- CONVERSATION CONTEXT (summary of earlier exchanges) ---\n"
-                f"{self._rolling_summary}"
+                f"{warm}"
             )
 
         augmented_system = "\n".join(system_parts)
@@ -149,6 +158,17 @@ class ContextManager:
 
         return messages
 
+    def _warm_text(self) -> str:
+        """The rolling summary, then each message not yet summarized, briefly."""
+        lines = [
+            f"{msg['role']}: {msg['content'][:_UNSUMMARIZED_CHARS]}"
+            for msg in self._unsummarized
+        ]
+        if not lines:
+            return self._rolling_summary
+        later = "Since then (not yet summarized):\n" + "\n".join(lines)
+        return f"{self._rolling_summary}\n{later}" if self._rolling_summary else later
+
     def compress_evicted(
         self,
         evicted_exchanges: List[Dict[str, str]],
@@ -157,14 +177,16 @@ class ContextManager:
         Compress evicted exchanges into the rolling summary (Tier 2).
 
         Called when messages fall out of the hot window. Instead of
-        dropping them, we ask the LLM to summarize them and merge
-        the result into the rolling summary.
+        dropping them, the LLM summarizes them into the rolling summary,
+        once SUMMARY_BATCH_MESSAGES have gathered.
 
         Args:
             evicted_exchanges: Messages that were trimmed from Tier 1.
         """
-        if not evicted_exchanges:
+        self._unsummarized.extend(evicted_exchanges or [])
+        if len(self._unsummarized) < SUMMARY_BATCH_MESSAGES:
             return
+        evicted_exchanges, self._unsummarized = self._unsummarized, []
 
         # Format evicted exchanges for summarization
         exchange_text = "\n".join(
@@ -220,6 +242,7 @@ class ContextManager:
     def reset(self) -> None:
         """Reset all tiers — full clean slate."""
         self._rolling_summary = ""
+        self._unsummarized.clear()
         self._all_exchanges.clear()
         logger.debug("ContextManager: Full reset")
 
