@@ -15,7 +15,7 @@ from ..core.setup_queue import (
     value_error,
 )
 from ..core.skill_store import delete_skill, save_skill
-from . import action_events, turns
+from . import action_events, stop, turns
 from .goal_updates import apply_goal_updates, open_while_sending
 from .llm_bridge import ask_llm
 from .output_hooks import emit_activity, get_embeddings, persist_assistant_turn
@@ -415,8 +415,6 @@ async def on_setup_result(app: Any, logger: Logger, data: dict) -> None:
     if pending is None:
         logger.warning(f"JARVIS: Ignoring a result for unknown setup {ref!r}")
         return
-    from . import stop, turns
-
     stop.claim_turn(app, pending.goal_id)
     async with turns.turn(app, pending.goal_id):
         await _resume_after_setup(app, logger, pending, data)
@@ -1127,9 +1125,10 @@ async def act_on_root_response(
             )
             await app._act_on_root_response(retry_response, depth + 1)
             return
-        apply_goal_updates(app, parsed.get("goal_updates", []))
+        ended = apply_goal_updates(app, parsed.get("goal_updates", []), tell=False)
         app.output_manager.handle_response({"output": output})
         persist_assistant_turn(app, output)
+        stop.tell_left_running(app, ended)
         if hasattr(app, "mcp_dispatch_docs"):
             app.mcp_dispatch_docs.clear()
         dismissed = app.goals.dismiss_completed()

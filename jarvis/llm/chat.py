@@ -397,11 +397,14 @@ class LLM:
         A DNS blip on the way to a cloud model used to reach the user as "I had
         trouble formatting my response", which pointed at the wrong thing.
         """
-        return self._fallback_response(
+        response = self._fallback_response(
             "I can't reach my language model right now, so I couldn't answer that "
             f"({describe_provider_error(error)}). Try again in a moment; "
             "`jarvis providers` shows the provider setup."
         )
+        # A reminder the model never read is still news (root_handlers).
+        response["unreachable"] = True
+        return response
 
     @staticmethod
     def _extract_json(text: str) -> tuple[dict | None, str]:

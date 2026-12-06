@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import time
 from dataclasses import dataclass
 from logging import Logger
 from typing import Any, Callable, Sequence
@@ -353,6 +354,8 @@ def _note_signal(
         askpass.task_ended(pid)
         newest.pop(pid, None)
         _reminders_shown(app).pop(pid, None)
+        _quiet_checks(app).pop(pid, None)
+        _unread(app).discard(pid)
         return lambda: False
     if kind != "REMIND" or pid is None:
         return lambda: False
@@ -577,6 +580,58 @@ def _reminders_shown(app: Any) -> dict:
     return shown
 
 
+# A reminder with nothing new reaches the model again only after these gaps,
+# doubling from the first to the last and starting over at news. Yakup's
+# 2026-12-05 password wait: 742 such reminders in 12 hours, each a model call,
+# until NVIDIA answered 429; this makes it about 30.
+QUIET_CHECK_FIRST_SECONDS = 60
+QUIET_CHECK_MAX_SECONDS = 1800
+
+
+def _quiet_checks(app: Any) -> dict:
+    """PID -> (when its next quiet reminder reaches the model, the gap before it)."""
+    checks = getattr(app, "_quiet_checks", None)
+    if checks is None:
+        checks = app._quiet_checks = {}
+    return checks
+
+
+def _unread(app: Any) -> set:
+    """PIDs whose news the model has not read: it could not be reached."""
+    unread = getattr(app, "_unread_reminders", None)
+    if unread is None:
+        unread = app._unread_reminders = set()
+    return unread
+
+
+def _quiet_check_due(app: Any, pids: list) -> bool:
+    """True when a reminder with nothing new should still reach the model.
+
+    The model may still act on what it passed over (a "[Y/n]" it did not
+    answer) or see a job stuck, so it is asked now and then, less often the
+    longer nothing changes.
+    """
+    now = time.monotonic()
+    checks = _quiet_checks(app)
+    if not any(checks.get(pid, (now, 0))[0] <= now for pid in pids):
+        return False
+    for pid in pids:
+        gap = checks.get(pid, (now, QUIET_CHECK_FIRST_SECONDS // 2))[1]
+        gap = min(gap * 2, QUIET_CHECK_MAX_SECONDS)
+        checks[pid] = (now + gap, gap)
+    return True
+
+
+def _news_now(app: Any, pids: list) -> None:
+    """News reached the model: the next quiet one waits the first gap."""
+    now = time.monotonic()
+    for pid in pids:
+        _quiet_checks(app)[pid] = (
+            now + QUIET_CHECK_FIRST_SECONDS,
+            QUIET_CHECK_FIRST_SECONDS,
+        )
+
+
 def _card_note(asked: list[str]) -> str:
     """What a signal's turn is told while its request's card waits."""
     return (
@@ -632,6 +687,22 @@ async def _answer_signals(
         live = [i for i in live if i not in read]
         if not live:
             return
+    goal_id = getattr(owning_goal, "id", None)
+    # Read before the model answers: the user may decide meanwhile, and an
+    # answer written under the card must not send the same call again.
+    asked = turns.card_lines(app, goal_id)
+    pids = [i.signal.get("pid") for i in live]
+    unread = _unread(app) & set(pids)
+    nothing_new = _shows_nothing_new(app, live, asked) and not unread
+    quiet = nothing_new and not Config.PROGRESS_MESSAGES
+    if quiet and not _quiet_check_due(app, pids):
+        logger.info(
+            f"JARVIS: REMIND for pid(s) {pids} shows nothing new; the model is "
+            "not asked until the next quiet check"
+        )
+        return
+    if not nothing_new:
+        _news_now(app, [i.signal.get("pid") for i in live if _plain_reminder(i)])
     one = live[0] if len(live) == 1 else None
     outcomes = [i.outcome for i in live]
 
@@ -686,10 +757,6 @@ async def _answer_signals(
     context += await _config_hint_for_signals(
         app, logger, outcomes, owning_goal, signal_text
     )
-    goal_id = getattr(owning_goal, "id", None)
-    # Read before the model answers: the user may decide meanwhile, and an
-    # answer written under the card must not send the same call again.
-    asked = turns.card_lines(app, goal_id)
     if asked:
         turns.ended_under_card(
             app,
@@ -734,7 +801,6 @@ async def _answer_signals(
             if str(i.signal.get("type") or "").upper() == "REMIND"
         ],
     )
-    quiet = _shows_nothing_new(app, live, asked) and not Config.PROGRESS_MESSAGES
     if quiet:
         context += (
             "\nNOTHING_NEW: these reminders show what the last ones did. Say "
@@ -757,6 +823,21 @@ async def _answer_signals(
             "newer reminder replaced it"
         )
         return
+    if isinstance(response, dict) and response.get("unreachable"):
+        if not nothing_new:
+            # At 17:58 on 2026-12-05 pacman's "[Y/n]" came while no provider
+            # answered, and every later reminder showed the same, so it read
+            # as old news. It stays news until the model has read it; the
+            # user is told once that the model cannot be reached.
+            _unread(app).update(pids)
+            if unread:
+                logger.info(
+                    f"JARVIS: the model is still unreachable for pid(s) {pids}; "
+                    "the user was told the first time"
+                )
+                return
+    else:
+        _unread(app).difference_update(pids)
     with turns.words_only(bool(asked)), turns.nothing_new(quiet):
         await app._act_on_root_response(response)
 
