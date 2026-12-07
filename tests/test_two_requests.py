@@ -724,6 +724,9 @@ class TestQuietReminders:
             root_actions, "persist_assistant_turn", lambda *a, **k: None
         )
         monkeypatch.setattr(Config, "PROGRESS_MESSAGES", False)
+        # What a quiet turn says, once it comes; when it comes is
+        # TestQuietRemindersWait's.
+        monkeypatch.setattr(root_handlers, "QUIET_CHECK_FIRST_SECONDS", 0)
 
     def _run(self, app, *signals):
         async def run():
@@ -835,3 +838,94 @@ class TestQuietReminders:
             _tail(_SYNCING, "r3"),
         )
         assert ["NOTHING_NEW" in c for c in model.contexts] == [False, False, True]
+
+
+@pytest.mark.unit
+class TestQuietRemindersWait:
+    """Yakup's password wait (2026-12-05): 742 reminders with nothing new in
+    twelve hours, each a model call, until NVIDIA answered 429 and the
+    removal's own result got "I can't reach my language model". A reminder
+    with nothing new now reaches the model 1, 2, 4, 8… minutes apart, up to
+    30, starting over whenever something changes."""
+
+    @pytest.fixture(autouse=True)
+    def _clock(self, monkeypatch):
+        monkeypatch.setattr(root_actions, "emit_activity", lambda *a, **k: None)
+        monkeypatch.setattr(
+            root_actions, "persist_assistant_turn", lambda *a, **k: None
+        )
+        monkeypatch.setattr(Config, "PROGRESS_MESSAGES", False)
+        self.now = 0.0
+        monkeypatch.setattr(
+            root_handlers, "time", SimpleNamespace(monotonic=lambda: self.now)
+        )
+
+    def _at(self, app, seconds, text=_SYNCING):
+        """A reminder `seconds` after the first, as dispatch sends one every 30 s."""
+        self.now = float(seconds)
+        asyncio.run(_signal(app, _tail(text, f"r{seconds}", seconds)))
+
+    def _asked_at(self, app, model, seconds, text=_SYNCING):
+        before = len(model.contexts)
+        self._at(app, seconds, text)
+        return len(model.contexts) > before
+
+    def test_a_quiet_reminder_waits_for_its_check(self, two, model):
+        app, _, _ = two
+        _real_acts(app)
+        model.reply = {"action": "wait"}
+        assert self._asked_at(app, model, 0)
+        assert not self._asked_at(app, model, 30), "nothing new, a minute not up"
+        assert self._asked_at(app, model, 60)
+        assert "NOTHING_NEW" in model.contexts[-1]
+
+    def test_the_gaps_double_up_to_half_an_hour(self, two, model):
+        app, _, _ = two
+        _real_acts(app)
+        model.reply = {"action": "wait"}
+        asked = [s for s in range(0, 3 * 3600, 30) if self._asked_at(app, model, s)]
+        assert asked[:6] == [0, 60, 180, 420, 900, 1860]
+        assert {b - a for a, b in zip(asked[5:], asked[6:])} == {1800}
+        assert len(asked) == 10, "of 360 reminders in three hours"
+
+    def test_news_starts_the_gaps_over(self, two, model):
+        app, _, _ = two
+        _real_acts(app)
+        model.reply = {"action": "wait"}
+        for s in (0, 60, 180, 420):
+            assert self._asked_at(app, model, s)
+        assert self._asked_at(app, model, 450, _ASKS), "the [Y/n] is news"
+        assert not self._asked_at(app, model, 480, _ASKS)
+        assert self._asked_at(app, model, 510, _ASKS), "a minute after the news"
+
+    def test_the_setting_asks_every_time(self, two, model, monkeypatch):
+        app, _, _ = two
+        _real_acts(app)
+        monkeypatch.setattr(Config, "PROGRESS_MESSAGES", True)
+        model.reply = {"action": "wait"}
+        assert all(self._asked_at(app, model, s) for s in (0, 30, 60, 90))
+
+    def test_news_the_model_could_not_read_stays_news(self, two, model):
+        """17:58: pacman's "[Y/n]" came while no provider answered; every
+        later reminder showed the same, and read as old news."""
+        app, _, _ = two
+        _real_acts(app)
+        cannot = "I can't reach my language model right now."
+        model.reply = {"action": "respond", "output": cannot, "unreachable": True}
+        assert self._asked_at(app, model, 0, _ASKS)
+        assert self._asked_at(app, model, 30, _ASKS), "asked again at once"
+        model.reply = {"action": "respond", "output": "pacman asks to confirm."}
+        assert self._asked_at(app, model, 60, _ASKS)
+        assert not any("NOTHING_NEW" in c for c in model.contexts)
+        assert app.output_manager.said == [cannot, "pacman asks to confirm."]
+        assert not self._asked_at(app, model, 90, _ASKS), "read now"
+
+    def test_a_quiet_check_that_cannot_reach_the_model_stays_quiet(self, two, model):
+        app, _, _ = two
+        _real_acts(app)
+        model.reply = {"action": "wait"}
+        self._at(app, 0)
+        model.reply = {"action": "respond", "output": "x", "unreachable": True}
+        assert self._asked_at(app, model, 60)
+        assert app.output_manager.said == []
+        assert not self._asked_at(app, model, 90), "it had read this one"

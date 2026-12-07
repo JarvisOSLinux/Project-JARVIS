@@ -179,7 +179,6 @@ class ContextManager:
         )
 
         try:
-            # Use the LLM to generate a compressed summary
             summary = self._provider.chat(
                 [
                     {
@@ -189,32 +188,34 @@ class ContextManager:
                     {"role": "user", "content": prompt},
                 ]
             )
-
-            # Clean up — remove any JSON wrapper the model might add
-            summary = summary.strip().strip('"').strip("'")
-
-            if summary and len(summary) > 10:
-                self._rolling_summary = summary
-                logger.info(
-                    f"ContextManager: Compressed {len(evicted_exchanges)} messages "
-                    f"into summary ({len(summary)} chars)"
-                )
-            else:
-                logger.warning("ContextManager: Summarization returned empty result")
-
         except Exception as e:
             logger.warning(f"ContextManager: Summarization failed (non-fatal): {e}")
-            # Fallback: simple truncated concatenation
-            fallback_parts = []
-            if self._rolling_summary:
-                fallback_parts.append(self._rolling_summary)
-            for msg in evicted_exchanges:
-                role = msg["role"]
-                content = msg["content"][:200]
-                fallback_parts.append(f"{role}: {content}")
+            self._concatenate(evicted_exchanges)
+            return
 
-            self._rolling_summary = " | ".join(fallback_parts)[-2000:]
-            logger.info("ContextManager: Used fallback concatenation for summary")
+        # A provider can answer with no text at all (content null): on
+        # 2026-12-05 that raised on .strip() 87 times.
+        summary = (summary or "").strip().strip('"').strip("'")
+        if len(summary) > 10:
+            self._rolling_summary = summary
+            logger.info(
+                f"ContextManager: Compressed {len(evicted_exchanges)} messages "
+                f"into summary ({len(summary)} chars)"
+            )
+        else:
+            # Kept rather than lost: these exchanges have already left the window.
+            logger.warning("ContextManager: Summarization returned empty result")
+            self._concatenate(evicted_exchanges)
+
+    def _concatenate(self, evicted_exchanges: List[Dict[str, str]]) -> None:
+        """The summary without the model: the old one plus each message's start."""
+        fallback_parts = []
+        if self._rolling_summary:
+            fallback_parts.append(self._rolling_summary)
+        for msg in evicted_exchanges:
+            fallback_parts.append(f"{msg['role']}: {msg['content'][:200]}")
+        self._rolling_summary = " | ".join(fallback_parts)[-2000:]
+        logger.info("ContextManager: Used fallback concatenation for summary")
 
     def reset(self) -> None:
         """Reset all tiers — full clean slate."""

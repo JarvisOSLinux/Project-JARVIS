@@ -136,6 +136,12 @@ def _short_circuit_repeat(
         stored = f"{stopped} Its last answer is in the failed step above. {advice}"
     else:
         shown = stored = f"{stopped} {advice}"
+    from . import stop
+
+    running_shown, running_stored = stop.left_running(app, [goal_id])
+    if running_shown:
+        shown += "\n" + running_shown
+        stored += "\n" + running_stored
     app.output_manager.handle_response({"output": shown})
     persist_assistant_turn(app, stored)
     if hasattr(app, "mcp_dispatch_docs"):
