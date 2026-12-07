@@ -8,12 +8,19 @@ from unittest.mock import Mock
 
 import pytest
 
+from jarvis.llm import context_manager
 from jarvis.llm.context_manager import ContextManager
 
 _EVICTED = [
     {"role": "user", "content": "Remove these packages"},
     {"role": "assistant", "content": "pacman is asking to confirm."},
 ]
+
+
+@pytest.fixture(autouse=True)
+def _one_exchange_a_batch(monkeypatch):
+    """These cases are about one summary call's answer, not when it comes."""
+    monkeypatch.setattr(context_manager, "SUMMARY_BATCH_MESSAGES", len(_EVICTED))
 
 
 def _manager(answer):

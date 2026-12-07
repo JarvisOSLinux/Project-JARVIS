@@ -251,7 +251,8 @@ class TestRemindersWhileACardWaits:
         note = context.split("AWAITING_APPROVAL: ", 1)[1]
         assert "text=Y" in note
         assert "dispatch send_input" not in context, "no invitation to ask again"
-        assert app.output_manager.said == ["It waits for your Y."]
+        # With progress messages off the card says it (Test A, 2026-12-06).
+        assert app.output_manager.said == []
 
     @pytest.mark.parametrize(
         "reply",
@@ -715,7 +716,12 @@ _ASKS = ":: Proceed with installation? [Y/n]"
 @pytest.mark.unit
 class TestQuietReminders:
     """Yakup's system update (2026-12-01): a reminder hits, nothing yet,
-    JARVIS stays quiet; one shows the "[Y/n]", and it asks with a card."""
+    JARVIS stays quiet; one shows the "[Y/n]", and it asks with a card.
+
+    Test A (2026-12-06): pacman's progress bars made every reminder news, and
+    each was told, six messages after the "y". With progress messages off, a
+    job still printing is not told; one that has gone quiet is told once, if
+    no card or password popup asks the user already."""
 
     @pytest.fixture(autouse=True)
     def _quiet(self, monkeypatch):
@@ -735,23 +741,42 @@ class TestQuietReminders:
 
         asyncio.run(run())
 
-    def test_a_reminder_with_nothing_new_says_nothing(self, two, model):
+    def test_a_job_gone_quiet_is_told_once(self, two, model):
         app, _, _ = two
         _real_acts(app)
         model.reply = {"action": "respond", "output": "Still updating."}
-        self._run(app, _tail(_SYNCING), _tail(_SYNCING, "r2", 90))
-        assert len(model.contexts) == 2, "it still looks"
-        assert "NOTHING_NEW" not in model.contexts[0]
-        assert "NOTHING_NEW" in model.contexts[1]
+        self._run(
+            app,
+            _tail(_SYNCING),
+            _tail(_SYNCING, "r2", 90),
+            _tail(_SYNCING, "r3", 120),
+        )
+        assert len(model.contexts) == 3, "it still looks"
+        assert "PROGRESS" in model.contexts[0]
+        assert "GONE_QUIET" in model.contexts[1]
+        assert "NOTHING_NEW" in model.contexts[2]
         assert app.output_manager.said == ["Still updating."]
 
-    def test_new_output_may_be_told(self, two, model):
+    def test_a_job_still_printing_is_not_told(self, two, model):
         app, _, _ = two
         _real_acts(app)
         model.reply = {"action": "respond", "output": "It is downloading."}
         self._run(app, _tail(_SYNCING), _tail(_SYNCING + "\nDownloading…", "r2"))
-        assert "NOTHING_NEW" not in model.contexts[1]
-        assert app.output_manager.said == ["It is downloading."] * 2
+        assert all("PROGRESS" in c for c in model.contexts)
+        assert app.output_manager.said == []
+
+    def test_printing_again_lets_it_be_told_again(self, two, model):
+        app, _, _ = two
+        _real_acts(app)
+        model.reply = {"action": "respond", "output": "It waits."}
+        self._run(
+            app,
+            _tail(_SYNCING),
+            _tail(_SYNCING, "r2"),
+            _tail(_SYNCING + "\nbuilding", "r3"),
+            _tail(_SYNCING + "\nbuilding", "r4"),
+        )
+        assert app.output_manager.said == ["It waits."] * 2
 
     def test_the_setting_lets_it_speak_every_time(self, two, model, monkeypatch):
         app, _, _ = two
@@ -769,7 +794,16 @@ class TestQuietReminders:
         self._run(app, _tail(_ASKS))
         model.reply = {"action": "dispatch", "tasks": [_YES]}
         self._run(app, _tail(_ASKS, "r2"))
-        assert "NOTHING_NEW" in model.contexts[1]
+        assert "GONE_QUIET" in model.contexts[1]
+        assert calls == [update.id]
+
+    def test_a_job_still_printing_may_still_act(self, two, model, monkeypatch):
+        app, update, _ = two
+        _real_acts(app)
+        calls = _sent(monkeypatch)
+        model.reply = {"action": "dispatch", "tasks": [_YES]}
+        self._run(app, _tail(_ASKS))
+        assert "PROGRESS" in model.contexts[0]
         assert calls == [update.id]
 
     def test_a_comment_says_nothing_either(self, two, model, monkeypatch):
@@ -799,7 +833,7 @@ class TestQuietReminders:
 
         asyncio.run(run())
         assert ["NOTHING_NEW" in c for c in model.contexts] == [False, False, True]
-        assert app.output_manager.said == ["It waits for your Y."] * 2
+        assert app.output_manager.said == [], "the card says it"
 
     def test_a_password_popup_is_news(self, two, model, monkeypatch):
         app, _, _ = two
@@ -815,7 +849,9 @@ class TestQuietReminders:
         waiting.append(1)
         self._run(app, _tail(_SYNCING, "r2"))
         assert "NOTHING_NEW" not in model.contexts[1]
-        assert len(app.output_manager.said) == 2
+        self._run(app, _tail(_SYNCING, "r3"))
+        assert "GONE_QUIET" not in model.contexts[2]
+        assert app.output_manager.said == [], "the popup says it"
 
     def test_a_result_is_always_news(self, two, model):
         app, _, _ = two
@@ -837,7 +873,8 @@ class TestQuietReminders:
             _tail("building", "r2", pid=2),
             _tail(_SYNCING, "r3"),
         )
-        assert ["NOTHING_NEW" in c for c in model.contexts] == [False, False, True]
+        assert ["PROGRESS" in c for c in model.contexts] == [True, True, False]
+        assert "GONE_QUIET" in model.contexts[2]
 
 
 @pytest.mark.unit
@@ -877,6 +914,8 @@ class TestQuietRemindersWait:
         assert self._asked_at(app, model, 0)
         assert not self._asked_at(app, model, 30), "nothing new, a minute not up"
         assert self._asked_at(app, model, 60)
+        assert "GONE_QUIET" in model.contexts[-1]
+        assert self._asked_at(app, model, 180)
         assert "NOTHING_NEW" in model.contexts[-1]
 
     def test_the_gaps_double_up_to_half_an_hour(self, two, model):
@@ -917,8 +956,10 @@ class TestQuietRemindersWait:
         model.reply = {"action": "respond", "output": "pacman asks to confirm."}
         assert self._asked_at(app, model, 60, _ASKS)
         assert not any("NOTHING_NEW" in c for c in model.contexts)
-        assert app.output_manager.said == [cannot, "pacman asks to confirm."]
+        assert "PROGRESS" in model.contexts[-1], "read now, as news"
         assert not self._asked_at(app, model, 90, _ASKS), "read now"
+        assert self._asked_at(app, model, 120, _ASKS)
+        assert app.output_manager.said == [cannot, "pacman asks to confirm."]
 
     def test_a_quiet_check_that_cannot_reach_the_model_stays_quiet(self, two, model):
         app, _, _ = two

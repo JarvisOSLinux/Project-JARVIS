@@ -2,12 +2,51 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from . import turns
 
 # What a waiting card of a request that has ended reads as.
 ENDED_CARD = "Not asked any more: its request had ended."
+
+_ID = r"[0-9a-f]{8}"
+_IN_BRACKETS = re.compile(
+    rf"\s*\((?P<label>(?:goal|request)\s*(?:id\s*)?:?\s*)?\[?(?P<id>{_ID})\]?\)",
+    re.IGNORECASE,
+)
+_LABELLED = re.compile(
+    rf"\b(?P<label>goal|request)\s+(?:id\s+)?\[?(?P<id>{_ID})\]?", re.IGNORECASE
+)
+_BARE = re.compile(rf"\[?\b(?P<id>{_ID})\b\]?")
+
+
+def without_ids(app: Any, text: str) -> str:
+    """The text with the request ids the model echoed taken out.
+
+    The model reads each request by its id and wrote it back to the user:
+    "System update (goal 451ba96b) completed", "Goal 451ba96b (system
+    update) is still active" (Yakup's Test A, 2026-12-06). An id after
+    "goal" or "request" goes whatever it is; any other only when it is a
+    request JARVIS has, since eight hex digits can be something else.
+    """
+    listed = getattr(getattr(app, "goals", None), "get_all_goals", None)
+    known = {g.id for g in listed()} if callable(listed) else set()
+
+    def in_brackets(m: re.Match) -> str:
+        return "" if m.group("label") or m.group("id") in known else m.group(0)
+
+    def labelled(m: re.Match) -> str:
+        return "The request" if m.group("label")[0].isupper() else "the request"
+
+    def bare(m: re.Match) -> str:
+        return "" if m.group("id") in known else m.group(0)
+
+    out = _BARE.sub(bare, _LABELLED.sub(labelled, _IN_BRACKETS.sub(in_brackets, text)))
+    if out == text:
+        return text
+    out = re.sub(r"[ \t]{2,}", " ", out)
+    return re.sub(r"[ \t]+([,.:;!?)])", r"\1", out).strip()
 
 
 def apply_goal_updates(app: Any, updates: Any, *, tell: bool = True) -> list:
