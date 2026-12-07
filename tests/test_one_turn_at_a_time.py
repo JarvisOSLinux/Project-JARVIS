@@ -16,6 +16,14 @@ today?". The update finished; the chat did not read well:
 - replies named requests by their ids: "System update (goal 451ba96b)";
 - each model call was followed by a summary call, 29 on top of 33, while the
   provider answered 429.
+
+Test A again (2026-12-07), with all of that in: smooth, but the update's
+reminder turn came right after the Outlook question's turn had sent its
+calendar call, checked the Outlook request, and answered and closed it, by way
+of eleven replies with no action; Outlook's own result then found its request
+gone and said "list-calendars (microsoft-365) finished after its request had
+ended". And each reminder turn during the install checked the "y"'s result
+twice.
 """
 
 import asyncio
@@ -135,6 +143,15 @@ def _remind(pid, at="r1"):
 
 def _signal(app, sig):
     return asyncio.create_task(root_handlers.on_dispatch_signal(app, _LOG, dict(sig)))
+
+
+def _answered(app, sig):
+    """One signal, answered to the end."""
+
+    async def run():
+        await asyncio.wait_for(_signal(app, sig), 5)
+
+    asyncio.run(run())
 
 
 async def _users_turn(app, model, goal, context="NEW INPUT"):
@@ -447,3 +464,139 @@ class TestSummaries:
         assert (
             len(summaries) == 2
         ), "nine exchanges left the window: one call each before"
+
+
+@pytest.mark.unit
+class TestATurnKeptToItsRequest:
+    @pytest.fixture
+    def handled(self, monkeypatch):
+        handled = AsyncMock()
+        monkeypatch.setattr(root_actions, "_handle_status", handled)
+        return handled
+
+    def _result_turn(self, app, model, reply, pid=1):
+        model.replies = [reply]
+        _answered(app, _exit(pid))
+
+    def test_another_request_is_not_checked(self, test_a, handled):
+        app, update, outlook, model = test_a
+        self._result_turn(app, model, {"action": "status", "goal_id": outlook.id})
+        handled.assert_not_awaited()
+        assert app.output_manager.said == []
+
+    def test_its_own_request_is(self, test_a, handled):
+        app, update, outlook, model = test_a
+        self._result_turn(app, model, {"action": "status", "goal_id": update.id})
+        handled.assert_awaited_once()
+
+    def test_another_request_is_not_ended(self, test_a):
+        app, update, outlook, model = test_a
+        both = [
+            {"id": outlook.id, "status": "completed", "result": "no events"},
+            {"id": update.id, "status": "completed", "result": "updated"},
+        ]
+        self._result_turn(
+            app, model, {"action": "respond", "output": "Done.", "goal_updates": both}
+        )
+        assert app.goals.get_goal(outlook.id).status.value == "active"
+        assert app.goals.get_goal(update.id) is None, "its own ends"
+        assert app.output_manager.said == ["Done."]
+
+    def test_it_is_told_which_request_it_is_for(self, test_a):
+        app, update, outlook, model = test_a
+        self._result_turn(app, model, {"action": "wait"})
+        assert f"THIS_TURN: for request {update.id}" in model.contexts[0]
+        assert '"run the system update"' in model.contexts[0]
+
+    def test_every_context_of_the_turn_says_it(self, test_a):
+        from jarvis.runtime import root_context
+
+        app, update, outlook, model = test_a
+
+        async def run():
+            async with turns.turn(app, update.id, kept=True):
+                return root_context.this_turn_line(app)
+
+        assert asyncio.run(run()).startswith(f"THIS_TURN: for request {update.id}")
+
+    def test_alone_it_needs_no_telling(self, test_a):
+        from jarvis.runtime import root_context
+
+        app, update, outlook, model = test_a
+        app.goals.complete_goal(outlook.id, "no events")
+        app.goals.dismiss_completed()
+
+        async def run():
+            async with turns.turn(app, update.id, kept=True):
+                return root_context.this_turn_line(app)
+
+        assert asyncio.run(run()) == ""
+
+    def test_the_users_turn_is_not_kept(self, test_a, handled):
+        """The user may ask after anything: "is the update done?"."""
+        app, update, outlook, model = test_a
+        model.replies = [{"action": "status", "goal_id": update.id}]
+        asyncio.run(_users_turn(app, model, outlook))
+        handled.assert_awaited_once()
+
+    def test_a_card_and_a_setup_turn_are_kept(self, test_a, monkeypatch):
+        app, update, outlook, model = test_a
+        kept = []
+
+        async def note(*args, **kwargs):
+            kept.append(turns.only_for())
+
+        monkeypatch.setattr(root_handlers, "_resume_after_confirmation", note)
+        monkeypatch.setattr(root_actions, "_resume_after_setup", note)
+        app.confirmation.resolve = lambda data: SimpleNamespace(session_id=update.id)
+        app.setups = SimpleNamespace(pop=lambda ref: SimpleNamespace(goal_id=update.id))
+        asyncio.run(root_handlers.on_confirmation_response(app, _LOG, {"id": "c1"}))
+        asyncio.run(root_actions.on_setup_result(app, _LOG, {"id": "s1"}))
+        assert kept == [update.id, update.id]
+
+
+@pytest.mark.unit
+class TestAReminderTurnsStatusCheck:
+    def test_it_ends_the_turn(self, test_a, monkeypatch):
+        app, update, outlook, model = test_a
+        handled = AsyncMock()
+        monkeypatch.setattr(root_actions, "_handle_status", handled)
+        model.replies = [{"action": "status", "goal_id": update.id}]
+        _answered(app, _remind(1))
+        assert len(model.contexts) == 1
+        handled.assert_not_awaited()
+
+
+@pytest.mark.unit
+class TestAResultReadBeforeItsRequestEnded:
+    def test_it_is_not_announced(self, test_a):
+        app, update, outlook, model = test_a
+        app._pid_tools = {4: ("microsoft-365", "list-calendars")}
+        turns.saw_results(app, [4])
+        app.goals.complete_goal(outlook.id, "no events")
+        _answered(app, _exit(4))
+        assert app.output_manager.said == []
+        assert model.contexts == []
+
+    def test_one_not_read_still_is(self, test_a):
+        app, update, outlook, model = test_a
+        app._pid_tools = {4: ("microsoft-365", "list-calendars")}
+        app.goals.complete_goal(outlook.id, "no events")
+        _answered(app, _exit(4))
+        (line,) = app.output_manager.said
+        assert line.endswith("finished after its request had ended.")
+
+
+@pytest.mark.unit
+def test_an_unusable_reply_is_logged(test_a, monkeypatch, caplog):
+    app, update, outlook, model = test_a
+    monkeypatch.setattr(root_actions, "build_root_context", lambda *a, **k: "ROOT")
+    monkeypatch.setattr(
+        root_actions, "ask_llm", AsyncMock(return_value={"action": "wait"})
+    )
+    caplog.set_level(logging.WARNING)
+    asyncio.run(app._act_on_root_response({"tool": "list-calendars", "params": {}}))
+    (warning,) = [
+        r.getMessage() for r in caplog.records if "parse error" in r.getMessage()
+    ]
+    assert "reply began" in warning and "list-calendars" in warning

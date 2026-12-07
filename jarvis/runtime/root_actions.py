@@ -416,7 +416,7 @@ async def on_setup_result(app: Any, logger: Logger, data: dict) -> None:
         logger.warning(f"JARVIS: Ignoring a result for unknown setup {ref!r}")
         return
     stop.claim_turn(app, pending.goal_id)
-    async with turns.turn(app, pending.goal_id):
+    async with turns.turn(app, pending.goal_id, kept=True):
         await _resume_after_setup(app, logger, pending, data)
 
 
@@ -975,6 +975,30 @@ async def _handle_skill_write(
 
 
 COMMENT_MAX_CHARS = 300
+_REPLY_START_CHARS = 300
+
+
+def _reply_start(response: Any) -> str:
+    """The start of a reply the parser could not use, for the log."""
+    try:
+        text = json.dumps(response, default=str)
+    except (TypeError, ValueError):
+        text = repr(response)
+    return text[:_REPLY_START_CHARS]
+
+
+def _own_updates(logger: Logger, updates: Any, kept_to: str) -> list:
+    """The goal updates of a turn kept to one request, about that request only."""
+    own = []
+    for update in updates if isinstance(updates, list) else []:
+        if isinstance(update, dict) and update.get("id") not in (None, kept_to):
+            logger.info(
+                f"JARVIS: goal update for [{update.get('id')}] dropped: this turn "
+                f"is kept to goal [{kept_to}]"
+            )
+            continue
+        own.append(update)
+    return own
 
 
 def _say_comment(app: Any, response: Any, action: str) -> None:
@@ -1033,7 +1057,12 @@ async def act_on_root_response(
 
     if "error" in parsed:
         err = parsed["error"]
-        logger.warning(f"JARVIS: Root parse error: {err} — retrying with correction")
+        # Eleven of Test A's 49 replies (2026-12-07) had no usable action, and
+        # what they held was only in the DEBUG log.
+        logger.warning(
+            f"JARVIS: Root parse error: {err} — retrying with correction; the "
+            f"reply began {_reply_start(response)}"
+        )
         context = build_root_context(app, logger)
         context += (
             f"\nYour last response had a format error: {err}\n"
@@ -1064,6 +1093,29 @@ async def act_on_root_response(
             )
             return
         parsed["goal_updates"] = []
+    kept_to = turns.only_for()
+    if kept_to:
+        parsed["goal_updates"] = _own_updates(
+            logger, parsed.get("goal_updates"), kept_to
+        )
+        checked = parsed.get("goal_id") if action == "status" else None
+        if checked and checked != kept_to:
+            logger.info(
+                f"JARVIS: status of goal [{checked}] not checked: this turn is "
+                f"kept to goal [{kept_to}], and that request has turns of its own"
+            )
+            apply_goal_updates(app, parsed["goal_updates"])
+            return
+    if action == "status" and turns.reminders_only():
+        # Test A (2026-12-07): each reminder turn during the install checked
+        # the "y"'s result twice, twelve calls in all; the reminder carries
+        # the job's output already.
+        logger.info(
+            "JARVIS: a status check in a reminder turn ends it: the reminder "
+            "shows the job's output"
+        )
+        apply_goal_updates(app, parsed.get("goal_updates", []))
+        return
     if action == "respond" and turns.keeps_quiet():
         logger.info(
             "JARVIS: reply not shown: a reminder turn with PROGRESS_MESSAGES off "

@@ -30,6 +30,7 @@ from .root_context import (
     format_server_docs,
     now_line,
     required_config_keys,
+    this_turn_line,
     use_docs_now,
 )
 from .session_commands import handle_slash_command, session_reply
@@ -478,8 +479,10 @@ def _results_nobody_waits_for(
     had ended; its result started a turn with no request to answer, and the
     model went and listed the user's Steam library (2026-11-30). Such a
     result now only reaches the screen, like a task a stop left running.
-    A reminder from one goes nowhere. Returns the signals of tasks JARVIS
-    did not send (a deferred request's timer), which still get a turn.
+    A reminder from one goes nowhere, and so does a result the model read
+    in a check of the request before it ended it. Returns the signals of
+    tasks JARVIS did not send (a deferred request's timer), which still get
+    a turn.
     """
     sent = getattr(app, "_pid_tools", None) or {}
     rest = []
@@ -491,6 +494,11 @@ def _results_nobody_waits_for(
         if str(item.outcome.get("type") or "").upper() not in _ENDS:
             continue
         sent.pop(pid, None)
+        if _result_read(app, item):
+            # Test A (2026-12-07): "list-calendars (microsoft-365) finished
+            # after its request had ended", under the answer that had read it.
+            logger.info(f"JARVIS: pid {pid} ended; its request read it and ended")
+            continue
         word = _ENDED_AS.get(action_events.outcome(item.outcome)[0], "failed")
         text = f"{_task_title(app, pid)} {word} after its request had ended."
         logger.info(f"JARVIS: pid {pid} ended with no request waiting: {text}")
@@ -749,6 +757,9 @@ async def _answer_signals(
         if goal_ctx:
             parts.append(f"INTENT: {owning_goal.description}")
             parts.append(f"GOAL_STATE: {compact_payload_for_llm(goal_ctx)}")
+        kept = this_turn_line(app)
+        if kept:
+            parts.append(kept)
         actions = chat_actions(
             app,
             getattr(owning_goal, "chat_session", None)
@@ -904,6 +915,7 @@ async def _answer_signals(
         turns.words_only(bool(asked)),
         turns.nothing_new(hide),
         turns.carrying(draft is not None),
+        turns.answering_reminders(all(_plain_reminder(i) for i in live)),
     ):
         await app._act_on_root_response(response)
 
@@ -1001,7 +1013,7 @@ async def on_confirmation_response(
     if pending is None:
         return
     stop.claim_turn(app, pending.session_id)
-    async with turns.turn(app, pending.session_id):
+    async with turns.turn(app, pending.session_id, kept=True):
         await _resume_after_confirmation(app, logger, pending)
 
 

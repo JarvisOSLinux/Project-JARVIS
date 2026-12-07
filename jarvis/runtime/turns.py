@@ -25,6 +25,10 @@ messages told the calendar. Now:
   that answers the news gets it (`hold_draft`, `take_draft`): Test A showed
   "the y is queued" after it had gone through, and "I need that sign-in
   result" after it had come;
+- a turn its own task, card or setup started is kept to its request
+  (`only_for`): told so in every context it builds, it may not check or end
+  another request, which gets turns of its own. A turn for the user's message
+  is not kept, since the user may ask about anything (2026-12-07);
 - signals that come in while the lane is busy are answered together, in one
   turn, once it is free; while other tasks of the request still run, a
   signal waits a moment first, so tasks that end together answer once;
@@ -92,6 +96,12 @@ _NEWS_AT_CALL: ContextVar[Optional[int]] = ContextVar(
 # Whether the turn that runs was handed a held reply (it is not held again).
 _CARRYING: ContextVar[bool] = ContextVar("jarvis_carrying", default=False)
 
+# The request a turn is kept to: one its own task, card or setup started.
+_ONLY_FOR: ContextVar[Optional[str]] = ContextVar("jarvis_only_for", default=None)
+
+# Whether the turn that runs answers plain reminders only.
+_REMINDERS: ContextVar[bool] = ContextVar("jarvis_reminders", default=False)
+
 
 @dataclass
 class _Lane:
@@ -130,14 +140,18 @@ def _turn_lock(app: Any) -> asyncio.Lock:
 
 
 @asynccontextmanager
-async def _the_turn(app: Any, goal_id: str, lane: _Lane) -> AsyncIterator[None]:
-    """Hold the one turn for the request."""
+async def _the_turn(
+    app: Any, goal_id: str, lane: _Lane, kept: bool
+) -> AsyncIterator[None]:
+    """Hold the one turn for the request; `kept` keeps it to that request."""
     async with _turn_lock(app):
         lane.running = True
         token = _TURN_FOR.set(goal_id)
+        kept_token = _ONLY_FOR.set(goal_id if kept else None)
         try:
             yield
         finally:
+            _ONLY_FOR.reset(kept_token)
             _TURN_FOR.reset(token)
             lane.running = False
 
@@ -177,19 +191,55 @@ def forget(app: Any, pids: Any) -> None:
 
 
 @asynccontextmanager
-async def turn(app: Any, goal_id: Optional[str]) -> AsyncIterator[None]:
-    """Run one turn for the request, once the turn running has ended."""
+async def turn(
+    app: Any, goal_id: Optional[str], *, kept: bool = False
+) -> AsyncIterator[None]:
+    """Run one turn for the request, once the turn running has ended.
+
+    A turn its own card or setup started is `kept` to the request, like one
+    its tasks' signals start (`deliver`); one for the user's message is not,
+    since the user may ask about anything.
+    """
     if not goal_id:
         yield
         return
     lane = _lane(app, goal_id)
     lane.turns += 1
     try:
-        async with _the_turn(app, goal_id, lane):
+        async with _the_turn(app, goal_id, lane, kept):
             yield
     finally:
         lane.turns -= 1
         _release(app, goal_id, lane)
+
+
+def only_for() -> Optional[str]:
+    """The request the running turn is kept to, or None.
+
+    In Yakup's Test A (2026-12-07) the system update's reminder turn came
+    right after the Outlook question's turn had sent its calendar call, read
+    that in the history every request shares, checked the Outlook request,
+    and answered and closed it, by way of eleven replies with no action and
+    three and a half minutes; Outlook's own result, there since 05:21:14,
+    then found its request gone. A turn its own task, card or setup started
+    now works on that request only: it is told so in every context it
+    builds, and checking or ending another request is refused.
+    """
+    return _ONLY_FOR.get()
+
+
+@contextmanager
+def answering_reminders(on: bool) -> Iterator[None]:
+    """While on, the turn answers plain reminders only."""
+    token = _REMINDERS.set(on)
+    try:
+        yield
+    finally:
+        _REMINDERS.reset(token)
+
+
+def reminders_only() -> bool:
+    return _REMINDERS.get()
 
 
 def working_for(app: Any) -> Any:
@@ -233,7 +283,7 @@ async def deliver(
         if wait:
             await asyncio.sleep(COALESCE_SECONDS)
         while lane.pending:
-            async with _the_turn(app, goal_id, lane):
+            async with _the_turn(app, goal_id, lane, True):
                 batch, lane.pending = lane.pending, []
                 try:
                     await answer(batch)
