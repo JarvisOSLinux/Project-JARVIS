@@ -150,3 +150,18 @@ def test_search_results_always_name_the_servers_found(mode):
     rendered = format_search_results("weather", HITS, mode)
     for hit in HITS:
         assert hit["server_id"] in rendered
+
+
+def test_installed_servers_are_listed_first():
+    # #351: Microsoft 365 was installed and signed in; CalDAV got installed.
+    from jarvis.runtime.root_context import format_search_results
+
+    rows = [
+        {"server_id": "caldav", "score": 0.9},
+        {"server_id": "microsoft-365", "score": 0.7, "installed": True},
+        {"server_id": "google-calendar", "score": 0.6},
+    ]
+    rendered = format_search_results("calendar", rows)
+    assert rendered.index("microsoft-365") < rendered.index("caldav")
+    assert rendered.index("caldav") < rendered.index("google-calendar")
+    assert "Prefer an [INSTALLED] server" in rendered
