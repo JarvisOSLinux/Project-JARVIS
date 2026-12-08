@@ -344,3 +344,20 @@ class TestOllamaCloud:
         pool = ComponentFactory._build_provider_pool()
         provider = pool.entries[0].provider
         assert "Authorization" not in provider.headers
+
+
+def test_the_suite_never_starts_a_server_or_pulls_a_model(monkeypatch):
+    # #352: conftest's guard, through the path that leaked.
+    from jarvis.contextor.embeddings import LlamaEmbeddings
+
+    started = []
+
+    def popen(*args, **kwargs):
+        started.append(args)
+        raise OSError("not in tests")
+
+    monkeypatch.setattr(runner.models, "ensure", lambda spec: started.append(spec))
+    monkeypatch.setattr(runner.subprocess, "Popen", popen)
+    monkeypatch.setattr(runner.LlamaServer, "is_up", lambda self: False)
+    assert LlamaEmbeddings().ensure_model() is False
+    assert started == []
