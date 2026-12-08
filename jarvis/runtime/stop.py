@@ -130,6 +130,57 @@ def _title(app: Any, pid: Any) -> str:
     return f"{record['title']}" + (f": {detail}" if detail else "")
 
 
+# --- tasks a request leaves running when it ends -----------------------------
+
+_LAST_LINE_CHARS = 160
+
+
+def _last_line(output: str) -> str:
+    lines = [" ".join(line.split()) for line in str(output or "").splitlines()]
+    last = next((line for line in reversed(lines) if line), "")
+    return last if len(last) <= _LAST_LINE_CHARS else last[: _LAST_LINE_CHARS - 1] + "…"
+
+
+def left_running(app: Any, goal_ids: Any) -> tuple[str, str]:
+    """What to tell the user of these requests' tasks that are still running.
+
+    Returns (shown, stored): the stored text leaves out the tasks' output,
+    which is the tool's text, not ours (#165). On 2026-12-05 JARVIS gave up
+    on a removal while its pacman waited at "[Y/n]"; a task of an ended
+    request is heard from again only when it ends, so that one held
+    pacman's lock for five hours and nobody knew it was there.
+    """
+    goals = getattr(app, "goals", None)
+    if goals is None:
+        return "", ""
+    pids: list = []
+    for goal_id in goal_ids or ():
+        goal = goals.get_goal(goal_id)
+        for pid in getattr(goal, "task_pids", None) or ():
+            if pid not in pids:
+                pids.append(pid)
+    gone = _killed(app) | set(_detached(app))
+    open_ = {r["id"]: r for r in action_events.running(app)}
+    shown, stored = [], []
+    for pid in pids:
+        record = open_.get(f"tool:{pid}")
+        if record is None or pid in gone:
+            continue
+        line = f"{_title(app, pid)} is still running, though its request has ended."
+        stored.append(line)
+        last = _last_line(record.get("output", ""))
+        shown.append(line + (f' Its last output: "{last}"' if last else ""))
+    return "\n".join(shown), "\n".join(stored)
+
+
+def tell_left_running(app: Any, goal_ids: Any) -> None:
+    """Say which tasks of these requests, which have just ended, still run."""
+    shown, stored = left_running(app, goal_ids)
+    if shown:
+        app.output_manager.handle_response({"output": shown})
+        persist_assistant_turn(app, stored)
+
+
 # --- the stop ----------------------------------------------------------------
 
 

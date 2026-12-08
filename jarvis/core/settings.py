@@ -69,10 +69,10 @@ SETTINGS: Tuple[Setting, ...] = (
     ),
     Setting(
         "PROGRESS_MESSAGES",
-        "Messages while a task runs, even with nothing new",
+        "Progress messages while a task runs",
         "Chat",
         "bool",
-        hint="Off: JARVIS speaks during a task only when its output changes",
+        hint="Off: during a task JARVIS speaks when it goes quiet, asks or ends",
     ),
     Setting(
         "OUTPUT_MODE",

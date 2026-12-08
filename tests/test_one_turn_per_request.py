@@ -1,4 +1,4 @@
-"""One model turn at a time per request (#284).
+"""One model turn at a time per request (#284), and for every request (2026-12-06).
 
 Found twice: "kernel version and uptime" got two answers, the first saying
 uptime was still running when both tasks had ended in the same second; and
@@ -169,7 +169,10 @@ def test_results_during_another_turn_of_the_request_wait_for_it(setup):
 
 
 @pytest.mark.unit
-def test_other_requests_do_not_wait(setup):
+def test_other_requests_wait_for_the_turn(setup):
+    """Test A (2026-12-06): requests ran side by side, and the update's turn
+    stepped in between two steps of the Outlook question's. One turn at a
+    time now, whichever request it is for (tests/test_one_turn_at_a_time.py)."""
     app, goals, model = setup
     _goal(goals, [1], "update")
     _goal(goals, [7], "weather")
@@ -179,15 +182,13 @@ def test_other_requests_do_not_wait(setup):
         update = _signal(app, _exit(1))
         await asyncio.wait_for(model.started.wait(), 5)
         weather = _signal(app, _exit(7, "200 sunny"))
-        for _ in range(20):
-            if len(model.contexts) == 2:
-                break
-            await asyncio.sleep(0.01)
-        assert len(model.contexts) == 2
+        await asyncio.sleep(0.1)
+        assert len(model.contexts) == 1, "waits for the update's turn"
         model.gate.set()
         await _settle(update, weather)
 
     asyncio.run(run())
+    assert len(model.contexts) == 2 and "sunny" in model.contexts[1]
 
 
 @pytest.mark.unit

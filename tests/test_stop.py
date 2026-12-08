@@ -419,12 +419,19 @@ class TestStopOneTask:
             patch.object(root_handlers, "ask_llm", ask),
             patch.object(root_handlers, "emit_activity", lambda *a, **k: None),
         ):
+            # New output each time: a reminder with nothing new waits for its
+            # quiet check (TestQuietRemindersWait).
             for n in (1, 2):
                 _run(
                     lambda: root_handlers.on_dispatch_signal(
                         app,
                         LOG,
-                        {"type": "REMIND", "pid": 8, "data": "…", "timestamp": n},
+                        {
+                            "type": "REMIND",
+                            "pid": 8,
+                            "data": f"[{n}/9]",
+                            "timestamp": n,
+                        },
                     )
                 )
         assert "STOPPED_BY_USER: the user stopped run_job (shell): make" in contexts[0]

@@ -15,8 +15,8 @@ from ..core.setup_queue import (
     value_error,
 )
 from ..core.skill_store import delete_skill, save_skill
-from . import action_events, turns
-from .goal_updates import apply_goal_updates, open_while_sending
+from . import action_events, stop, turns
+from .goal_updates import apply_goal_updates, open_while_sending, without_ids
 from .llm_bridge import ask_llm
 from .output_hooks import emit_activity, get_embeddings, persist_assistant_turn
 from .password_wait import awaiting_password, popup_notes, waiting_note
@@ -415,10 +415,8 @@ async def on_setup_result(app: Any, logger: Logger, data: dict) -> None:
     if pending is None:
         logger.warning(f"JARVIS: Ignoring a result for unknown setup {ref!r}")
         return
-    from . import stop, turns
-
     stop.claim_turn(app, pending.goal_id)
-    async with turns.turn(app, pending.goal_id):
+    async with turns.turn(app, pending.goal_id, kept=True):
         await _resume_after_setup(app, logger, pending, data)
 
 
@@ -977,6 +975,60 @@ async def _handle_skill_write(
 
 
 COMMENT_MAX_CHARS = 300
+_REPLY_START_CHARS = 300
+# Actions that only look, and the two that do nothing; any other one, written
+# while news for its request came in, waits for the turn that answers the news.
+# A reply has its own hold, below.
+_LOOKS_ONLY = frozenset(
+    {
+        "respond",
+        "wait",
+        "status",
+        "search_tools",
+        "get_server_docs",
+        "recall",
+        "search_memory",
+        "list_memory",
+        "analyze_image",
+    }
+)
+
+
+_STEP_SHOWN_CHARS = 600
+
+
+def _step_shown(response: Any) -> str:
+    """A held step as the model is shown it again: without its comment."""
+    if isinstance(response, dict):
+        response = {k: v for k, v in response.items() if k != "comment"}
+    try:
+        text = json.dumps(response, default=str)
+    except (TypeError, ValueError):
+        text = repr(response)
+    return text[:_STEP_SHOWN_CHARS]
+
+
+def _reply_start(response: Any) -> str:
+    """The start of a reply the parser could not use, for the log."""
+    try:
+        text = json.dumps(response, default=str)
+    except (TypeError, ValueError):
+        text = repr(response)
+    return text[:_REPLY_START_CHARS]
+
+
+def _own_updates(logger: Logger, updates: Any, kept_to: str) -> list:
+    """The goal updates of a turn kept to one request, about that request only."""
+    own = []
+    for update in updates if isinstance(updates, list) else []:
+        if isinstance(update, dict) and update.get("id") not in (None, kept_to):
+            logger.info(
+                f"JARVIS: goal update for [{update.get('id')}] dropped: this turn "
+                f"is kept to goal [{kept_to}]"
+            )
+            continue
+        own.append(update)
+    return own
 
 
 def _say_comment(app: Any, response: Any, action: str) -> None:
@@ -992,11 +1044,26 @@ def _say_comment(app: Any, response: Any, action: str) -> None:
     comment = response.get("comment")
     if not isinstance(comment, str) or not comment.strip():
         return
-    text = " ".join(comment.split())
+    text = without_ids(app, " ".join(comment.split()))
     if len(text) > COMMENT_MAX_CHARS:
         text = text[: COMMENT_MAX_CHARS - 1] + "…"
     app.output_manager.handle_response({"output": text, "comment": True})
     persist_assistant_turn(app, text, comment=True)
+
+
+def show_reply(app: Any, logger: Logger, output: str, goal_updates: Any) -> None:
+    """Show and keep the model's reply, and apply the goal updates it carries."""
+    ended = apply_goal_updates(app, goal_updates or [], tell=False)
+    app.output_manager.handle_response({"output": output})
+    persist_assistant_turn(app, output)
+    stop.tell_left_running(app, ended)
+    if hasattr(app, "mcp_dispatch_docs"):
+        app.mcp_dispatch_docs.clear()
+    dismissed = app.goals.dismiss_completed()
+    if dismissed:
+        logger.info(f"JARVIS: Dismissed {len(dismissed)} completed goal(s)")
+    if Config.RESET_HISTORY_AFTER_RESPONSE:
+        app.llm.reset_history()
 
 
 async def act_on_root_response(
@@ -1020,7 +1087,12 @@ async def act_on_root_response(
 
     if "error" in parsed:
         err = parsed["error"]
-        logger.warning(f"JARVIS: Root parse error: {err} — retrying with correction")
+        # Eleven of Test A's 49 replies (2026-12-07) had no usable action, and
+        # what they held was only in the DEBUG log.
+        logger.warning(
+            f"JARVIS: Root parse error: {err} — retrying with correction; the "
+            f"reply began {_reply_start(response)}"
+        )
         context = build_root_context(app, logger)
         context += (
             f"\nYour last response had a format error: {err}\n"
@@ -1051,10 +1123,33 @@ async def act_on_root_response(
             )
             return
         parsed["goal_updates"] = []
+    kept_to = turns.only_for()
+    if kept_to:
+        parsed["goal_updates"] = _own_updates(
+            logger, parsed.get("goal_updates"), kept_to
+        )
+        checked = parsed.get("goal_id") if action == "status" else None
+        if checked and checked != kept_to:
+            logger.info(
+                f"JARVIS: status of goal [{checked}] not checked: this turn is "
+                f"kept to goal [{kept_to}], and that request has turns of its own"
+            )
+            apply_goal_updates(app, parsed["goal_updates"])
+            return
+    if action == "status" and turns.reminders_only():
+        # Test A (2026-12-07): each reminder turn during the install checked
+        # the "y"'s result twice, twelve calls in all; the reminder carries
+        # the job's output already.
+        logger.info(
+            "JARVIS: a status check in a reminder turn ends it: the reminder "
+            "shows the job's output"
+        )
+        apply_goal_updates(app, parsed.get("goal_updates", []))
+        return
     if action == "respond" and turns.keeps_quiet():
         logger.info(
-            "JARVIS: reply not shown: the reminders it answers show nothing new "
-            "(PROGRESS_MESSAGES is off)"
+            "JARVIS: reply not shown: a reminder turn with PROGRESS_MESSAGES off "
+            "speaks only once its job has gone quiet"
         )
         return
     if _checked_just_now(parsed, depth):
@@ -1063,6 +1158,13 @@ async def act_on_root_response(
             "row; ending the turn: its reminders and its end come as turns of their own"
         )
         apply_goal_updates(app, parsed.get("goal_updates", []))
+        return
+    if action not in _LOOKS_ONLY and turns.news_while_writing(app):
+        turns.hold_step(app, response, _step_shown(response))
+        logger.info(
+            f"JARVIS: '{action}' held: news for its request came in while it was "
+            "written; the turn for that news decides again"
+        )
         return
     _say_comment(app, response, action)
     if action == "respond":
@@ -1127,16 +1229,15 @@ async def act_on_root_response(
             )
             await app._act_on_root_response(retry_response, depth + 1)
             return
-        apply_goal_updates(app, parsed.get("goal_updates", []))
-        app.output_manager.handle_response({"output": output})
-        persist_assistant_turn(app, output)
-        if hasattr(app, "mcp_dispatch_docs"):
-            app.mcp_dispatch_docs.clear()
-        dismissed = app.goals.dismiss_completed()
-        if dismissed:
-            logger.info(f"JARVIS: Dismissed {len(dismissed)} completed goal(s)")
-        if Config.RESET_HISTORY_AFTER_RESPONSE:
-            app.llm.reset_history()
+        output = without_ids(app, output)
+        if turns.news_while_writing(app):
+            turns.hold_draft(app, output, parsed.get("goal_updates", []))
+            logger.info(
+                "JARVIS: reply held: news for its request came in while it was "
+                "written; the turn for that news answers with it"
+            )
+            return
+        show_reply(app, logger, output, parsed.get("goal_updates", []))
 
     elif action == "dispatch":
         if "tasks" in parsed:

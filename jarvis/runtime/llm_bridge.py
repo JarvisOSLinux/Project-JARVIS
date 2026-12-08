@@ -6,6 +6,7 @@ import time
 from logging import Logger
 from typing import Any, Callable, Dict, Optional
 
+from . import turns
 from .daemon_thread import run_in_daemon_thread
 from .output_hooks import emit_activity
 
@@ -51,6 +52,7 @@ async def ask_llm(
     async with app.llm_lock:
         if skip_if is not None and skip_if():
             return None
+        turns.model_called(app)
         if mode is not None:
             app.llm.switch_mode(mode)
         emit_activity(app, f"LLM ({app.llm.mode}) is thinking…", kind="llm")

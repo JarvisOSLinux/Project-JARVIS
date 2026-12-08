@@ -30,6 +30,19 @@ os.environ["JARVIS_CONFIG_DIR"] = _test_config_dir
 os.environ["PROVIDERS_FILE"] = os.path.join(_test_config_dir, "providers.json")
 
 
+@pytest.fixture(autouse=True)
+def _no_installed_servers(monkeypatch):
+    """Keep this machine's installed MCP servers out of every ROOT context.
+
+    The system scope (/usr/share/mcp/installed) is outside any temp HOME, so a
+    developer's root shell server would otherwise show up in tests that read
+    the context. Tests of the INSTALLED_SERVERS block point it elsewhere.
+    """
+    monkeypatch.setattr(
+        "jarvis.runtime.root_context._installed_dirs", lambda: (), raising=True
+    )
+
+
 @pytest.fixture
 def temp_env_file():
     """Create a temporary .env file for testing"""
