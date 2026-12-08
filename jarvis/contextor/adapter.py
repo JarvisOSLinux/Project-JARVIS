@@ -43,6 +43,7 @@ class ContextorAdapter:
         self._lock = threading.Lock()
         self._supports_sessions: Optional[bool] = None
         self._supports_delete_scope: Optional[bool] = None
+        self._store_refused = False
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -271,7 +272,7 @@ class ContextorAdapter:
             text = text[:max_chars] + "\n… [truncated]"
 
         vector = self._embed(text) or []
-        self._send(
+        result = self._send(
             {
                 "cmd": "store",
                 "theme": "conversation_log",
@@ -281,6 +282,16 @@ class ContextorAdapter:
                 "session_id": session_id,
             }
         )
+        if not result.get("ok"):
+            # Once: with no embedder every turn is refused, and nothing said so
+            # for ten days (#347).
+            if not self._store_refused:
+                self._store_refused = True
+                logger.warning(
+                    f"Contextor: chat turns are not being saved to memory: "
+                    f"{result.get('error', 'store refused')}"
+                )
+            return
         scope = f"session={session_id[:8]}" if session_id else "global"
         logger.debug(f"Contextor: Auto-stored {role} ({len(text)} chars, {scope})")
 
