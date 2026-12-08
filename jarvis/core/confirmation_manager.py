@@ -107,7 +107,13 @@ def describe_tool_call(detail: Dict[str, Any]) -> str:
     can't see *what* it is approving is not a boundary (#186). This turns a
     task's params into the actual command — ``pacman -Syu --noconfirm`` — rather
     than just the tool identity. Falls back to ``key=value`` for arbitrary tools.
+    A call the chat already made carries its ``note`` on every card (#350).
     """
+    note = detail.get("note")
+    return f"{_command(detail)}  ⚠ {note}" if note else _command(detail)
+
+
+def _command(detail: Dict[str, Any]) -> str:
     task = detail.get("task") or {}
     params = detail.get("params")
     if not isinstance(params, dict):
