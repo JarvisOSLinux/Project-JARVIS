@@ -10,7 +10,10 @@ WinRT toast code cannot be exercised on Linux CI and are not covered here.
 from __future__ import annotations
 
 import asyncio
+import errno
 import os
+import socket
+import sys
 
 import pytest
 
@@ -75,6 +78,93 @@ class TestLinuxIpcVerifyPeer:
         p.ipc_cleanup(sock_path)
 
         assert results == [True]
+
+
+class TestIpcServerTakeover:
+    """A second engine replaced the running one's sockets (#348)."""
+
+    @staticmethod
+    async def _handler(reader, writer):
+        writer.close()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("platform_cls", [LinuxPlatform, MacOSPlatform])
+    async def test_dead_socket_replaced_live_one_kept(self, platform_cls, tmp_path):
+        p = platform_cls()
+        path = str(tmp_path / "s.sock")
+        dead = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        dead.bind(path)
+        dead.close()  # the file stays, nothing listens on it
+
+        server = await p.create_ipc_server(path, self._handler)
+        async with server:
+            with pytest.raises(OSError) as refused:
+                await p.create_ipc_server(path, self._handler)
+            assert refused.value.errno == errno.EADDRINUSE
+            reader, writer = await asyncio.open_unix_connection(path)
+            assert await reader.read() == b"", "the first server still answers"
+            writer.close()
+            await writer.wait_closed()
+        p.ipc_cleanup(path)
+
+    @pytest.mark.asyncio
+    @pytest.mark.skipif(sys.platform != "linux", reason="EAGAIN is Linux's answer")
+    @pytest.mark.parametrize("platform_cls", [LinuxPlatform, MacOSPlatform])
+    async def test_busy_socket_kept(self, platform_cls, tmp_path):
+        """A full backlog refuses with EAGAIN, but a listener is still there."""
+        p = platform_cls()
+        path = str(tmp_path / "s.sock")
+        busy = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        busy.bind(path)
+        busy.listen(0)
+        queued = p.ipc_connect(path)  # fills the backlog
+        inode = os.stat(path).st_ino
+        try:
+            with pytest.raises(OSError) as refused:
+                await p.create_ipc_server(path, self._handler)
+            assert refused.value.errno == errno.EADDRINUSE
+            assert os.stat(path).st_ino == inode
+        finally:
+            queued.close()
+            busy.close()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("platform_cls", [LinuxPlatform, MacOSPlatform])
+    async def test_another_user_s_live_socket_replaced(
+        self, platform_cls, tmp_path, monkeypatch
+    ):
+        """A squatter in a group-writable run dir must not keep JARVIS off it."""
+        p = platform_cls()
+        path = str(tmp_path / "s.sock")
+        squatter = await asyncio.start_unix_server(self._handler, path=path)
+        monkeypatch.setattr(p, "ipc_verify_owner", lambda path: False)
+        inode = os.stat(path).st_ino
+        async with squatter:
+            server = await p.create_ipc_server(path, self._handler)
+            async with server:
+                assert os.stat(path).st_ino != inode
+        p.ipc_cleanup(path)
+
+    @pytest.mark.asyncio
+    async def test_windows_dead_port_replaced_live_one_kept(
+        self, tmp_path, monkeypatch
+    ):
+        monkeypatch.setattr(
+            "jarvis.platform.windows._lock_down_to_current_user", lambda path: None
+        )
+        p = WindowsPlatform()
+        path = str(tmp_path / "s.sock")
+        server = await p.create_ipc_server(path, self._handler)
+        server.close()  # its .port file stays, nothing listens on the port
+        await server.wait_closed()
+
+        server = await p.create_ipc_server(path, self._handler)
+        async with server:
+            with pytest.raises(OSError) as refused:
+                await p.create_ipc_server(path, self._handler)
+            assert refused.value.errno == errno.EADDRINUSE
+            p.ipc_connect(path).close()
+        p.ipc_cleanup(path)
 
 
 class TestWindowsTokenAuth:

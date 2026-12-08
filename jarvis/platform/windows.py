@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import os
 import secrets
 import socket
@@ -84,6 +85,14 @@ class WindowsPlatform(BasePlatform):
         client_handler: Callable[[asyncio.StreamReader, asyncio.StreamWriter], Any],
     ) -> asyncio.AbstractServer:
         os.makedirs(os.path.dirname(path), exist_ok=True)
+        # shortcut: a stale .port file whose port another program now listens
+        # on reads as in use; the named pipe above would end that.
+        try:
+            self.ipc_connect(path).close()
+        except (OSError, ValueError):
+            pass  # no port file, or nothing answers on its port
+        else:
+            raise OSError(errno.EADDRINUSE, f"{path} is in use; not replacing it")
         server = await asyncio.start_server(client_handler, host="127.0.0.1", port=0)
         port = server.sockets[0].getsockname()[1]
         port_file = path + _PORT_FILE_SUFFIX

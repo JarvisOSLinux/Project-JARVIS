@@ -50,6 +50,7 @@ Architecture:
 from __future__ import annotations
 
 import asyncio
+import sys
 from typing import Any, Dict, Optional
 
 from textual import on
@@ -665,3 +666,5 @@ def run_tui() -> None:
     JarvisLogger.apply_tui_root_mitigation()
     app = JarvisTUI()
     app.run()
+    if app.return_code:
+        sys.exit(app.return_code)

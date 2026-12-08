@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from typing import Any
 
+from rich.text import Text
 from textual.widgets import Input
 
 
@@ -23,9 +24,14 @@ async def start_jarvis(app: Any, logger: Any) -> None:
     """Create the Jarvis engine and start its event loop."""
     # Lazy import avoids pulling engine deps when only introspecting TUI.
     from ..main import Jarvis
+    from ..platform.engine_lock import EngineLockedError
 
     try:
         jarvis = Jarvis(tui_mode=True)
+    except EngineLockedError as e:
+        # Printed after the screen is gone: there is nothing to do in it.
+        app.exit(return_code=1, message=Text(str(e)))
+        return
     except Exception as e:  # pragma: no cover - surfaced to the user
         logger.error(f"TUI: Failed to construct Jarvis: {e}", exc_info=True)
         app._append_log(f"[red]Failed to start JARVIS: {e}[/red]")
