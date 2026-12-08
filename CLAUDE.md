@@ -294,6 +294,7 @@ make check                  # Format + lint + typecheck + tests
 | `jarvis/tui/chat_view.py` | The chat as lines and folding blocks (#271): commands with their output, JARVIS's actions; browse mode |
 | `jarvis/tui/lifecycle.py` | App startup/shutdown, callback registration |
 | `jarvis/tui/confirm_modal.py` | Tool confirmation modal |
+| `jarvis/tui/confirmations_panel.py` | Confirmations panel under the session list (#235): pending (Tab, ↑/↓, y/n, Space marks a task, Enter approves the marked) and the last 50 resolved; decides through `io.apply_confirmation_decision`, refreshes on `ConfirmationManager.on_change` |
 | `jarvis/tui/setup_form.py` | The setup form (#254), shared by `jarvis setups fill` (inline) and the TUI (modal) |
 | `jarvis/tui/setups_view.py` | TUI list of pending setups (F3 / `/setups`) |
 | `jarvis/tui/tasks_view.py` | What JARVIS is doing now (F4 / `/tasks`): requests, running tasks with output, timers (#267) |
@@ -301,7 +302,7 @@ make check                  # Format + lint + typecheck + tests
 | `jarvis/core/settings.py` | The settings JARVIS can change while it runs: one list for the TUI and GUI-socket clients (`get_settings`/`set_setting`); `apply` checks, saves and makes a value live |
 | `jarvis/tui/provider_modal.py` | Provider add/edit modal |
 | `jarvis/tui/attach_picker.py` | `/attach`'s file picker: a `DirectoryTree` of folders, images and PDFs under `~` |
-| `jarvis/core/confirmation_manager.py` | Multi-channel confirmation gate; pending list persisted to `$JARVIS_DATA_DIR/confirmations.json` when built with a store path (#224) |
+| `jarvis/core/confirmation_manager.py` | Multi-channel confirmation gate; pending list persisted to `$JARVIS_DATA_DIR/confirmations.json` when built with a store path (#224), the last 50 resolved with their outcome to `confirmation_history.json` beside it (#235) |
 | `jarvis/core/setup_queue.py` | Pending server setups (#254): `setups.json` (daemon-owned, survives restarts) + the offline completion queue; stores what a server needs, never values |
 | `jarvis/core/constraint_store.py` | Standing path-prefix deny constraints (#214), enforced in `dispatch_flow` ahead of the confirmation mode |
 | `jarvis/core/socket_security.py` | Socket hardening |

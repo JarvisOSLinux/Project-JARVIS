@@ -447,6 +447,7 @@ async def dispatch_send(
         "notification_silent",
         Config.NOTIFICATION_SILENT,
     )
+    goal = app.goals.get_goal(session_id) if session_id else None
     await app.confirmation.request_confirmation(
         request_id=request_id,
         tasks=tasks,
@@ -458,6 +459,7 @@ async def dispatch_send(
         timeout=Config.CONFIRMATION_TIMEOUT,
         session_id=session_id,
         fingerprint=fingerprint,
+        chat_session=getattr(goal, "chat_session", None),
     )
 
     tool_names = [t["tool_name"] for t in tools_needing_confirmation]

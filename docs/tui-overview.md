@@ -13,7 +13,9 @@ JARVIS's TUI is built with **[Textual](https://textual.textualize.io/)** (Python
 ┌──────────────────┬──────────────────────────────────────────────────────┐
 │  Session sidebar │  Chat output (scrollable, Rich markup)               │
 │  (session list)  │                                                      │
-│                  │                                                      │
+│  Confirmations   │                                                      │
+│  (pending,       │                                                      │
+│   history)       │                                                      │
 ├──────────────────┴──────────────────────────────────────────────────────┤
 │  [Input line]                                                            │
 ├──────────────────────────────────────────────────────────────────────────┤
@@ -38,7 +40,8 @@ JARVIS's TUI is built with **[Textual](https://textual.textualize.io/)** (Python
 | `Ctrl+N` | New session |
 | `Ctrl+D` | Delete selected session (press twice to confirm) |
 | `Ctrl+Q` | Quit |
-| `Esc` | Close modal / return focus to input (from the sidebar or the chat too); on an empty input while JARVIS works, stop it (`/stop`) |
+| `Esc` | Close modal / return focus to input (from the sidebar, the chat or the confirmations panel too); on an empty input while JARVIS works, stop it (`/stop`) |
+| `Tab` (to the confirmations panel) | ↑/↓ choose a task, `y` approves its confirmation, `n` denies it, `Space` marks a task and `Enter` approves the marked ones and denies the rest, ←/→ switch between All and This session |
 | Drop a file | The terminal pastes its path; a paste that is only existing images or PDFs attaches them instead of typing them |
 
 ---
@@ -85,6 +88,8 @@ Full list in `jarvis/tui/slash_commands_doc.py`; handler in `jarvis/runtime/sess
 **`setup_form.py`** — The setup form (#254): every setting of one server on one screen, with a review step before saving. The TUI shows it in a modal when a server is waiting for setup; `jarvis setups fill` draws the same form under the prompt.
 
 **`setups_view.py`** — Servers waiting for setup (F3 or `/setups`): Enter opens the form, C cancels the setup. The status bar counts them.
+
+**`confirmations_panel.py`** — Under the session list (#235): pending confirmations (id, each task's command, age, chat and request) and the last 50 resolved with their outcome (approved, partial, denied, no answer) and time. Decides through the same `io.apply_confirmation_decision` as jarvis-app and `jarvis confirm`, and follows `ConfirmationManager.on_change`, so a decision made anywhere shows at once. The history is kept in `$JARVIS_DATA_DIR/confirmation_history.json`.
 
 **`confirm_modal.py`** — Tool-level action confirmation dialog: shows the full command each tool will run (not just the tool name, #186); Allow/Deny via Y/N or buttons, Esc = Deny. Integrates with `ConfirmationManager` via the TUI callback.
 

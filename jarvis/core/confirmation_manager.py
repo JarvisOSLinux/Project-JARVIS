@@ -42,6 +42,11 @@ construction, so a confirmation survives a daemon restart with its
 confirm``.  Without a ``store_path`` the manager is memory-only and touches no
 filesystem at all.
 
+**History (#235):** the last ``HISTORY_LIMIT`` resolved confirmations, each
+the summary ``list_pending()`` gave plus its outcome and when it was decided,
+are kept for the TUI's confirmations panel; with a store path they are
+mirrored to ``confirmation_history.json`` beside it the same way.
+
 **Offline decision queue:**
 
 Because the store is a plain file, ``jarvis confirm`` can read it with the
@@ -156,6 +161,9 @@ class PendingConfirmation:
     # The owning goal's id (dispatch session_id) so the resume path can scope the
     # dispatch to the goal and link the returned PIDs back to it (#190).
     session_id: Optional[str] = None
+    # The chat the goal was asked in: goals are dismissed once answered, and the
+    # TUI's "This session" filter still has to place the request (#235).
+    chat_session: Optional[str] = None
     # The full-batch dispatch fingerprint the repeat guard counted for this batch
     # (dispatch_flow._batch_fingerprint). Carried so the resume path can re-link
     # the approved PIDs to it and a later EXIT can reset the repeat window — the
@@ -179,6 +187,8 @@ class PendingConfirmation:
 
 STORE_FILENAME = "confirmations.json"
 DECISION_QUEUE_FILENAME = "confirmation_decisions.json"
+HISTORY_FILENAME = "confirmation_history.json"
+HISTORY_LIMIT = 50
 
 
 def store_path() -> Path:
@@ -246,7 +256,42 @@ def _summarize(p: PendingConfirmation) -> Dict[str, Any]:
         "tool_lines": p.tool_lines,
         "created_at": p.created_at,
         "session_id": p.session_id,
+        "chat_session": p.chat_session,
     }
+
+
+def _outcome(p: PendingConfirmation, response: Dict[str, Any]) -> str:
+    """How a response decides ``p``: approved, denied, partial or unanswered."""
+    indices = response.get("approved_indices")
+    if indices is None:
+        if response.get("approved", False):
+            return "approved"
+        if isinstance(response.get("unanswered_after"), (int, float)):
+            return "unanswered"
+        return "denied"
+    try:
+        chosen = {int(i) for i in indices} & set(range(len(p.confirm_details)))
+    except (TypeError, ValueError):
+        chosen = set()
+    if not chosen:
+        return "denied"
+    return "approved" if len(chosen) == len(p.confirm_details) else "partial"
+
+
+def _read_history(path: Path) -> List[Dict[str, Any]]:
+    """The persisted history, oldest first; ``[]`` when absent or unreadable."""
+    if not path.exists():
+        return []
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, list):
+            raise ValueError("history is not a list")
+    except Exception as e:
+        logger.warning(
+            "Could not read confirmation history from %s: %s; starting empty", path, e
+        )
+        return []
+    return [r for r in data if isinstance(r, dict) and r.get("id")][-HISTORY_LIMIT:]
 
 
 def load_pending_summaries(path: Path) -> List[Dict[str, Any]]:
@@ -351,6 +396,10 @@ class ConfirmationManager:
         self._desktop_tasks: Dict[str, asyncio.Task] = {}
         # TUI callback — async callable that pushes ConfirmModal and returns bool.
         self._tui_callback: Optional[Callable[[str, List[str]], Any]] = None
+        # The last HISTORY_LIMIT resolved, oldest first (#235).
+        self._history: List[Dict[str, Any]] = []
+        # Called after every change; the TUI's confirmations panel follows it.
+        self.on_change: Optional[Callable[[], None]] = None
         self._restore()
 
     # ------------------------------------------------------------------
@@ -371,7 +420,10 @@ class ConfirmationManager:
         starts empty rather than blocking startup. Nothing is lost that could
         run unapproved — the gated tasks were never dispatched.
         """
-        if self._store_path is None or not self._store_path.exists():
+        if self._store_path is None:
+            return
+        self._history = _read_history(self._store_path.with_name(HISTORY_FILENAME))
+        if not self._store_path.exists():
             return
 
         try:
@@ -407,6 +459,11 @@ class ConfirmationManager:
         aborted would leave the store claiming a confirmation that no longer
         exists.
         """
+        if self.on_change is not None:
+            try:
+                self.on_change()
+            except Exception as e:
+                logger.warning(f"A pending-confirmations listener failed: {e}")
         if self._store_path is None:
             return
         try:
@@ -419,6 +476,21 @@ class ConfirmationManager:
                 self._store_path,
                 e,
             )
+
+    def _remember(self, p: PendingConfirmation, outcome: str) -> None:
+        """Add a resolved confirmation to the history, mirrored beside the store.
+
+        Only what the pending store already held, plus the outcome and the time.
+        """
+        entry = {**_summarize(p), "outcome": outcome, "resolved_at": time.time()}
+        self._history = (self._history + [entry])[-HISTORY_LIMIT:]
+        if self._store_path is None:
+            return
+        path = self._store_path.with_name(HISTORY_FILENAME)
+        try:
+            _atomic_write_json(path, self._history)
+        except Exception as e:
+            logger.warning("Could not persist confirmation history to %s: %s", path, e)
 
     # ------------------------------------------------------------------
     # Setup
@@ -502,6 +574,7 @@ class ConfirmationManager:
         timeout: float = DEFAULT_TIMEOUT,
         session_id: Optional[str] = None,
         fingerprint: Optional[str] = None,
+        chat_session: Optional[str] = None,
     ) -> None:
         """Send confirmation notification and return immediately.
 
@@ -523,6 +596,7 @@ class ConfirmationManager:
             fingerprint: Repeat-guard batch fingerprint, stored so the resume
                 path can re-link approved PIDs and let a later EXIT reset the
                 repeat window (#205).
+            chat_session: The chat the owning goal was asked in (#235).
         """
         # Build a human-readable summary of tools needing confirmation. The
         # summary now carries the actual command (#186), not just the tool name,
@@ -537,6 +611,7 @@ class ConfirmationManager:
             denied_tools=list(denied_tools),
             dispatch_context=dispatch_context,
             session_id=session_id,
+            chat_session=chat_session,
             fingerprint=fingerprint,
             tool_names=tool_names,
             tool_lines=tool_lines,
@@ -583,6 +658,11 @@ class ConfirmationManager:
         """
         return [_summarize(p) for p in self._pending.values()]
 
+    def history(self) -> List[Dict[str, Any]]:
+        """The resolved confirmations kept, newest first, each a ``list_pending``
+        summary plus ``outcome`` and ``resolved_at`` (#235)."""
+        return list(reversed(self._history))
+
     def waiting_for(self, fingerprint: Optional[str]) -> Optional[Dict[str, Any]]:
         """The summary of a pending confirmation for this batch, if one waits.
 
@@ -620,6 +700,7 @@ class ConfirmationManager:
             return None
 
         pending = self._pending.pop(req_id)
+        self._remember(pending, _outcome(pending, response))
         self._persist()
 
         # Cancel the timeout task.

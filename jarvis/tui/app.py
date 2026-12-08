@@ -8,9 +8,9 @@ Layout:
     │ ──────────────── │ ─────────────────────────────  │
     │ > a1b2  Bug fix  │ you> …                         │
     │   c3d4  Refactor │ jarvis> …                      │
-    │                  │                                │
-    │                  │ ─────────────────────────────  │
-    │                  │ ❯ …                            │
+    │ Confirmations    │                                │
+    │ ▶ [ ] shell: …   │ ─────────────────────────────  │
+    │ History          │ ❯ …                            │
     ├───────────────────────────────────────────────────┤
     │ ● model: qwen3:4b   session: a1b2   Ctrl+Q quit   │
     └───────────────────────────────────────────────────┘
@@ -32,6 +32,9 @@ Keybindings:
     Esc     — dismiss the slash-command suggestions
     Ctrl+W  — delete the word left of the cursor (see ``command_input``)
     Click / arrows — switch session (in sidebar)
+    Tab     — into the confirmations panel (``confirmations_panel``): ↑/↓ move,
+              y approve, n deny, Space mark a task, Enter approve the marked,
+              ←/→ All / This session, Esc back
 
 Architecture:
     * A ``Jarvis(tui_mode=True)`` engine is created on mount and run as
@@ -78,6 +81,7 @@ from .chat_view import ChatView
 from .command_input import CommandDropdown, CommandInput
 from .config_modal import ConfigModal, ConfigModalResult
 from .confirm_modal import ConfirmModal
+from .confirmations_panel import ConfirmationsPanel, refresh_confirmations
 from .local_input import handle_local_input, show_attached
 from .session_sidebar import on_session_selected as handle_session_selected
 from .session_sidebar import refresh_sidebar
@@ -271,6 +275,7 @@ class JarvisTUI(App):
             with Vertical(id="sidebar"):
                 yield Label("Sessions  (Ctrl+N new)", id="sidebar-title")
                 yield ListView(id="session-list")
+                yield ConfirmationsPanel(id="confirmations")
             with Vertical(id="chat-pane"):
                 yield ChatView(id="chat-log")
                 yield Static("", id="activity", classes="-idle")
@@ -477,6 +482,7 @@ class JarvisTUI(App):
 
     def _on_session_switch(self, session: Any) -> None:
         show_session(self, session)
+        refresh_confirmations(self)
 
     @on(ListView.Selected, "#session-list")
     async def on_session_selected(self, event: ListView.Selected) -> None:
