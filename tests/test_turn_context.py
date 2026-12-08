@@ -10,7 +10,10 @@ twice (Microsoft 365: 128 KB a copy); and no turn had today's date, so
 """
 
 import asyncio
+import json
 import logging
+import os
+import time
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -123,7 +126,10 @@ class TestTheDate:
     def test_the_line_names_day_date_time_and_zone(self, monkeypatch):
         monkeypatch.setenv("TZ", "America/Los_Angeles")
         line = now_line(datetime(2026, 12, 1, 6, 43, tzinfo=_PACIFIC))
-        assert line == "NOW: Tuesday 2026-12-01 06:43 (America/Los_Angeles, UTC-08:00)"
+        assert line == (
+            "NOW: Tuesday 2026-12-01 06:43 (America/Los_Angeles, UTC-08:00); "
+            "today runs from 2026-12-01T00:00:00-08:00 to 2026-12-02T00:00:00-08:00"
+        )
 
     def test_the_zone_comes_from_localtime_without_tz(self, monkeypatch, tmp_path):
         zoneinfo = tmp_path / "zoneinfo" / "Europe"
@@ -137,7 +143,20 @@ class TestTheDate:
     def test_an_unknown_zone_keeps_the_offset(self, monkeypatch, tmp_path):
         monkeypatch.setenv("TZ", str(tmp_path / "nowhere"))
         line = now_line(datetime(2026, 12, 1, 6, 43, tzinfo=_PACIFIC))
-        assert line == "NOW: Tuesday 2026-12-01 06:43 (PST, UTC-08:00)"
+        assert line.startswith("NOW: Tuesday 2026-12-01 06:43 (PST, UTC-08:00); ")
+
+    def test_today_ends_at_the_next_local_midnight(self, monkeypatch):
+        """2026-03-08 starts at -08:00 and ends at -07:00 in Los Angeles."""
+        monkeypatch.setenv("TZ", "America/Los_Angeles")
+        time.tzset()
+        try:
+            moment = datetime(2026, 3, 8, 12, 0).astimezone()
+            start, end = root_context._today(moment, local=True)
+        finally:
+            monkeypatch.undo()
+            time.tzset()
+        assert start.isoformat() == "2026-03-08T00:00:00-08:00"
+        assert end.isoformat() == "2026-03-09T00:00:00-07:00"
 
     def test_every_root_turn_starts_with_it(self):
         context = build_root_context(_app(), _LOG, new_input="what do I have today?")
@@ -172,3 +191,91 @@ def test_the_prompt_never_says_to_dispatch_again_to_check(prompt):
     assert "dispatch again to re-check" not in text
     assert "Never dispatch a call again to check on it" in text
     assert "NOW (today's date, time and time zone)" in text
+
+
+_STEAM = "com.github.jarvisoslinux.mcp.steam"
+_ROOT_SHELL = "com.github.yakupatahanov.jarvis-shell-system-mcp"
+
+
+@pytest.mark.unit
+class TestInstalledServers:
+    """Test A (2026-12-07, third run): asked about the user's Steam wishlist,
+    the model searched for "web search" and answered with SteamDB's sales,
+    while the installed Steam server has a wishlist tool (#351)."""
+
+    @pytest.fixture
+    def dirs(self, tmp_path, monkeypatch):
+        user, system = tmp_path / "user", tmp_path / "system"
+        user.mkdir()
+        system.mkdir()
+        monkeypatch.setattr(root_context, "_installed_dirs", lambda: (user, system))
+        monkeypatch.setitem(root_context._installed, "key", None)
+        return user, system
+
+    @staticmethod
+    def _server(where, sid, **manifest):
+        (where / sid).mkdir()
+        (where / sid / "manifest.json").write_text(json.dumps({"id": sid, **manifest}))
+
+    def test_every_installed_server_is_named_with_its_summary(self, dirs):
+        user, system = dirs
+        self._server(user, _STEAM, summary="Steam store, sales, wishlist, library")
+        self._server(system, _ROOT_SHELL, summary="Run commands as root")
+        block = root_context.installed_servers()
+        assert block.startswith("INSTALLED_SERVERS (")
+        assert f"  {_STEAM}: Steam store, sales, wishlist, library" in block
+        assert f"  {_ROOT_SHELL}: Run commands as root" in block
+
+    def test_every_root_turn_has_it(self, dirs):
+        self._server(dirs[0], _STEAM, summary="Steam store, sales, wishlist")
+        context = build_root_context(_app(), _LOG, new_input="what's on my wishlist?")
+        assert f"{_STEAM}: Steam store, sales, wishlist" in context
+
+    def test_a_manifest_without_a_summary_says_what_it_has(self, dirs):
+        user, _ = dirs
+        self._server(user, "a.tagline", tagline="Tagged")
+        self._server(user, "b.described", description="Line one.\n  Line two.")
+        self._server(user, "c.keywords", keywords=["mail", "calendar"])
+        block = root_context.installed_servers()
+        assert "  a.tagline: Tagged" in block
+        assert "  b.described: Line one. Line two." in block
+        assert "  c.keywords: mail, calendar" in block
+
+    def test_a_long_summary_is_cut(self, dirs):
+        self._server(dirs[0], _STEAM, summary="word " * 100)
+        (line,) = [
+            l for l in root_context.installed_servers().splitlines() if _STEAM in l
+        ]
+        assert line.endswith("…")
+        assert len(line) <= len(f"  {_STEAM}: ") + root_context.INSTALLED_SUMMARY_CHARS
+
+    def test_an_install_shows_on_the_next_turn(self, dirs):
+        user, _ = dirs
+        self._server(user, _STEAM, summary="Steam")
+        assert "weather" not in root_context.installed_servers()
+        self._server(user, "com.example.weather", summary="Weather")
+        stat = user.stat()
+        os.utime(user, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000))
+        assert "com.example.weather: Weather" in root_context.installed_servers()
+
+    def test_an_unreadable_manifest_is_left_out(self, dirs):
+        user, _ = dirs
+        self._server(user, _STEAM, summary="Steam")
+        (user / "broken").mkdir()
+        (user / "broken" / "manifest.json").write_text("{not json")
+        block = root_context.installed_servers()
+        assert _STEAM in block and "broken" not in block
+
+    def test_with_none_installed_it_says_nothing(self, dirs):
+        assert root_context.installed_servers() == ""
+        assert "INSTALLED_SERVERS" not in build_root_context(
+            _app(), _LOG, new_input="hi"
+        )
+
+    def test_context_counts_it_as_tool_docs(self, dirs):
+        from jarvis.llm.context_breakdown import message_parts
+
+        self._server(dirs[0], _STEAM, summary="Steam")
+        block = root_context.installed_servers()
+        parts = {k: v for k, v in message_parts(block).items() if v}
+        assert parts == {"Tool docs": len(block)}

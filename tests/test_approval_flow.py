@@ -20,6 +20,7 @@ import signal
 import pytest
 
 import jarvis.core.confirmation_manager as cm
+from jarvis.config import Config
 from jarvis.core.confirmation_manager import ConfirmationManager
 from jarvis.dispatch.goal_manager import GoalManager
 from jarvis.platform.linux import LinuxPlatform
@@ -355,7 +356,10 @@ class TestOneCardAtATime:
         assert "AWAITING_APPROVAL" in model.contexts[1]
         assert app.only_speak == [False, True]
 
-    def test_a_plain_reminder_gets_a_turn_that_may_only_speak(self, flow):
+    def test_a_plain_reminder_gets_a_turn_that_may_only_speak(self, flow, monkeypatch):
+        """With progress messages on; off, it does not reach the model at all
+        (`TestAReminderUnderItsCard` in test_one_turn_at_a_time.py)."""
+        monkeypatch.setattr(Config, "PROGRESS_MESSAGES", True)
         app, goals, model = flow
         goal = goals.add_goal("update", chat_session="s1")
         goals.link_tasks(goal.id, [5])

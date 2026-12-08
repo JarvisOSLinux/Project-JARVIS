@@ -976,6 +976,36 @@ async def _handle_skill_write(
 
 COMMENT_MAX_CHARS = 300
 _REPLY_START_CHARS = 300
+# Actions that only look, and the two that do nothing; any other one, written
+# while news for its request came in, waits for the turn that answers the news.
+# A reply has its own hold, below.
+_LOOKS_ONLY = frozenset(
+    {
+        "respond",
+        "wait",
+        "status",
+        "search_tools",
+        "get_server_docs",
+        "recall",
+        "search_memory",
+        "list_memory",
+        "analyze_image",
+    }
+)
+
+
+_STEP_SHOWN_CHARS = 600
+
+
+def _step_shown(response: Any) -> str:
+    """A held step as the model is shown it again: without its comment."""
+    if isinstance(response, dict):
+        response = {k: v for k, v in response.items() if k != "comment"}
+    try:
+        text = json.dumps(response, default=str)
+    except (TypeError, ValueError):
+        text = repr(response)
+    return text[:_STEP_SHOWN_CHARS]
 
 
 def _reply_start(response: Any) -> str:
@@ -1128,6 +1158,13 @@ async def act_on_root_response(
             "row; ending the turn: its reminders and its end come as turns of their own"
         )
         apply_goal_updates(app, parsed.get("goal_updates", []))
+        return
+    if action not in _LOOKS_ONLY and turns.news_while_writing(app):
+        turns.hold_step(app, response, _step_shown(response))
+        logger.info(
+            f"JARVIS: '{action}' held: news for its request came in while it was "
+            "written; the turn for that news decides again"
+        )
         return
     _say_comment(app, response, action)
     if action == "respond":

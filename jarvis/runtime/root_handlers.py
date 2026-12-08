@@ -731,6 +731,17 @@ async def _answer_signals(
     # answer written under the card must not send the same call again.
     asked = turns.card_lines(app, goal_id)
     pids = [i.signal.get("pid") for i in live]
+    if asked and not Config.PROGRESS_MESSAGES and all(_plain_reminder(i) for i in live):
+        # Under its request's card the turn may only wait or speak, and with
+        # progress messages off a reminder turn's words are not shown there:
+        # in Test A (2026-12-07, third run) two such turns took 17 and 42 s,
+        # and the Steam answer waited behind the second.
+        logger.info(
+            f"JARVIS: REMIND for pid(s) {pids} not put to the model: its "
+            "request's approval card waits, and nothing it could say would be "
+            "shown"
+        )
+        return
     unread = _unread(app) & set(pids)
     nothing_new = _shows_nothing_new(app, live, asked) and not unread
     quiet = nothing_new and not Config.PROGRESS_MESSAGES
@@ -868,12 +879,18 @@ async def _answer_signals(
             '(a question in the output is answered with a card), else {"action": '
             '"wait"}.'
         )
-    if draft:
+    if draft is not None and draft.step is not None:
         context += (
-            f"\nDRAFT_NOT_SENT: your reply {json.dumps(draft)} was not shown: "
-            "what is above came in while you wrote it. Say what is true now "
-            "(respond), keeping what still holds, or carry on with the request "
-            "if it is not done."
+            f"\nDRAFT_NOT_SENT: your step {draft.output} was not taken: what is "
+            "above came in while you wrote it. Take it again only if it still "
+            "needs doing now; otherwise carry on from what is above."
+        )
+    elif draft is not None:
+        context += (
+            f"\nDRAFT_NOT_SENT: your reply {json.dumps(draft.output)} was not "
+            "shown: what is above came in while you wrote it. Say what is true "
+            "now (respond), keeping what still holds, or carry on with the "
+            "request if it is not done."
         )
 
     response = await ask_llm(

@@ -600,3 +600,202 @@ def test_an_unusable_reply_is_logged(test_a, monkeypatch, caplog):
         r.getMessage() for r in caplog.records if "parse error" in r.getMessage()
     ]
     assert "reply began" in warning and "list-calendars" in warning
+
+
+# Test A, third run (2026-12-07): the second "y" pacman never needed, exactly as
+# the model wrote it, with no "action" around it.
+_SHELL = "com.github.yakupatahanov.jarvis-shell-system-mcp"
+_SECOND_Y = {
+    "server": _SHELL,
+    "tool": "send_input",
+    "params": {"job": "pacman-Syu-7df0", "text": "y"},
+}
+
+
+@pytest.mark.unit
+class TestABareToolCall:
+    """All four unusable replies of the third run were a bare tool call."""
+
+    def test_it_is_a_dispatch(self):
+        parsed = TaskParser.parse(dict(_SECOND_Y))
+        assert parsed["action"] == "dispatch"
+        assert parsed["tasks"] == [{**_SECOND_Y, "remind_after": None}]
+
+    def test_so_is_a_task_list_without_its_action(self):
+        updates = [{"id": "g1", "status": "active"}]
+        parsed = TaskParser.parse({"tasks": [dict(_SECOND_Y)], "goal_updates": updates})
+        assert parsed["action"] == "dispatch"
+        assert [t["tool"] for t in parsed["tasks"]] == ["send_input"]
+        assert parsed["goal_updates"] == updates
+
+    @pytest.mark.parametrize(
+        "reply",
+        [{"tool": "list-calendars", "params": {}}, {"output": "hi"}, {"tasks": []}],
+    )
+    def test_anything_less_is_still_unusable(self, reply):
+        assert "error" in TaskParser.parse(reply)
+
+    def test_it_is_sent_without_a_retry(self, test_a, monkeypatch):
+        app, update, outlook, model = test_a
+        app._dispatch_execute_tasks = AsyncMock()
+        retry = AsyncMock(return_value={"action": "wait"})
+        monkeypatch.setattr(root_actions, "ask_llm", retry)
+        asyncio.run(app._act_on_root_response(dict(_SECOND_Y)))
+        (call,) = app._dispatch_execute_tasks.await_args_list
+        assert call.args[0][0]["tool"] == "send_input"
+        retry.assert_not_awaited()
+
+
+@pytest.mark.unit
+class TestAStepNewsCameMeanwhile:
+    """pacman's end came in while the model wrote a second "y" for it."""
+
+    @pytest.fixture(autouse=True)
+    def _sends(self, test_a):
+        app = test_a[0]
+        app._dispatch_execute_tasks = AsyncMock()
+
+    def test_it_waits_for_the_turn_that_answers_the_news(self, test_a):
+        app, update, outlook, model = test_a
+
+        async def run():
+            model.gate, model.started = asyncio.Event(), asyncio.Event()
+            model.replies = [
+                {"action": "dispatch", "tasks": [dict(_SECOND_Y)]},
+                {"action": "respond", "output": "The update finished."},
+            ]
+            reminder = _signal(app, _remind(1))
+            await asyncio.wait_for(model.started.wait(), 5)
+            result = _signal(app, _exit(1, "200 pacman exited 0"))
+            await asyncio.sleep(0.05)
+            model.gate.set()
+            await asyncio.wait_for(asyncio.gather(reminder, result), 5)
+
+        asyncio.run(run())
+        app._dispatch_execute_tasks.assert_not_awaited()
+        _, news = model.contexts
+        assert "pacman exited 0" in news
+        draft = news.split("DRAFT_NOT_SENT: ", 1)[1]
+        assert "send_input" in draft and "pacman-Syu-7df0" in draft
+        assert app.output_manager.said == ["The update finished."]
+
+    def test_a_look_is_not_held(self, test_a, monkeypatch):
+        app, update, outlook, model = test_a
+        looked = AsyncMock()
+        monkeypatch.setattr(root_actions, "_handle_search_tools", looked)
+
+        async def run():
+            model.gate, model.started = asyncio.Event(), asyncio.Event()
+            model.replies = [{"action": "search_tools", "capability": "calendar"}]
+            message = asyncio.create_task(_users_turn(app, model, outlook))
+            await asyncio.wait_for(model.started.wait(), 5)
+            result = _signal(app, _exit(4))
+            await asyncio.sleep(0.05)
+            model.gate.set()
+            await asyncio.wait_for(asyncio.gather(message, result), 5)
+
+        asyncio.run(run())
+        looked.assert_awaited_once()
+        assert "DRAFT_NOT_SENT" not in model.contexts[1]
+
+    def test_it_is_taken_when_the_news_needs_no_turn(self, test_a):
+        """The turn read the result itself, so its EXIT is dropped unanswered:
+        nothing stands against the step, and nothing else would move the
+        request on."""
+        app, update, outlook, model = test_a
+        calendar = {"server": "m365", "tool": "get-calendar-view", "params": {}}
+
+        async def run():
+            model.gate, model.started = asyncio.Event(), asyncio.Event()
+            model.replies = [{"action": "dispatch", "tasks": [calendar]}]
+            message = asyncio.create_task(_users_turn(app, model, outlook))
+            await asyncio.wait_for(model.started.wait(), 5)
+            result = _signal(app, _exit(4))
+            await asyncio.sleep(0.05)
+            turns.saw_results(app, [4])
+            model.gate.set()
+            await asyncio.wait_for(asyncio.gather(message, result), 5)
+
+        asyncio.run(run())
+        assert len(model.contexts) == 1
+        (call,) = app._dispatch_execute_tasks.await_args_list
+        assert call.args[0][0]["tool"] == "get-calendar-view"
+
+    def test_so_it_is_in_a_signals_turn(self, test_a):
+        """The drain that held it runs it: it is not held a second time, and
+        so not lost when the lane goes idle."""
+        app, update, outlook, model = test_a
+
+        async def run():
+            model.gate, model.started = asyncio.Event(), asyncio.Event()
+            model.replies = [{"action": "dispatch", "tasks": [dict(_SECOND_Y)]}]
+            reminder = _signal(app, _remind(1))
+            await asyncio.wait_for(model.started.wait(), 5)
+            result = _signal(app, _exit(1))
+            await asyncio.sleep(0.05)
+            turns.saw_results(app, [1])
+            model.gate.set()
+            await asyncio.wait_for(asyncio.gather(reminder, result), 5)
+
+        asyncio.run(run())
+        assert len(model.contexts) == 1
+        app._dispatch_execute_tasks.assert_awaited_once()
+
+    def test_without_news_it_is_taken_at_once(self, test_a):
+        app, update, outlook, model = test_a
+        model.replies = [{"action": "dispatch", "tasks": [dict(_SECOND_Y)]}]
+        _answered(app, _remind(1))
+        app._dispatch_execute_tasks.assert_awaited_once()
+
+
+async def _card_for(app, goal_id):
+    await app.confirmation.request_confirmation(
+        request_id="c1",
+        tasks=[_SECOND_Y],
+        tools_needing_confirmation=[
+            {"tool_name": f"{_SHELL}.send_input", "task": _SECOND_Y}
+        ],
+        approved_tasks=[],
+        denied_tools=[],
+        notification_silent=True,
+        timeout=0,
+        session_id=goal_id,
+        fingerprint=dispatch_flow._batch_fingerprint([_SECOND_Y]),
+    )
+
+
+@pytest.mark.unit
+class TestAReminderUnderItsCard:
+    """Two reminder turns under the "y"'s card took 17 and 42 s, could say
+    nothing that would be shown, and the Steam answer waited for the second."""
+
+    def _run(self, app, card_for, *signals):
+        async def run():
+            await _card_for(app, card_for)
+            for sig in signals:
+                await asyncio.wait_for(_signal(app, sig), 5)
+
+        asyncio.run(run())
+
+    def test_it_does_not_reach_the_model(self, test_a):
+        app, update, outlook, model = test_a
+        self._run(app, update.id, _remind(1), _remind(1, "r2"))
+        assert model.contexts == []
+        assert app.output_manager.said == []
+
+    def test_with_progress_messages_on_it_does(self, test_a, monkeypatch):
+        app, update, outlook, model = test_a
+        monkeypatch.setattr(Config, "PROGRESS_MESSAGES", True)
+        self._run(app, update.id, _remind(1))
+        assert len(model.contexts) == 1
+
+    def test_a_result_under_it_still_does(self, test_a):
+        app, update, outlook, model = test_a
+        self._run(app, update.id, _exit(1))
+        (context,) = model.contexts
+        assert "AWAITING_APPROVAL" in context
+
+    def test_another_requests_card_keeps_nothing_away(self, test_a):
+        app, update, outlook, model = test_a
+        self._run(app, outlook.id, _remind(1))
+        assert len(model.contexts) == 1

@@ -210,10 +210,16 @@ _OTHER_YES = {**_YES, "params": {"job": "1", "text": "Y"}}
 
 @pytest.mark.unit
 class TestRemindersWhileACardWaits:
-    """Yakup, 2026-12-01: reminders of running commands keep coming."""
+    """Yakup, 2026-12-01: reminders of running commands keep coming.
+
+    With progress messages off, a reminder of the card's own request does not
+    reach the model at all (`TestAReminderUnderItsCard` in
+    test_one_turn_at_a_time.py); these check the turn it gets with them on.
+    """
 
     @pytest.fixture(autouse=True)
     def _quiet(self, monkeypatch):
+        monkeypatch.setattr(Config, "PROGRESS_MESSAGES", True)
         monkeypatch.setattr(root_actions, "emit_activity", lambda *a, **k: None)
         monkeypatch.setattr(
             root_actions, "persist_assistant_turn", lambda *a, **k: None
@@ -251,8 +257,7 @@ class TestRemindersWhileACardWaits:
         note = context.split("AWAITING_APPROVAL: ", 1)[1]
         assert "text=Y" in note
         assert "dispatch send_input" not in context, "no invitation to ask again"
-        # With progress messages off the card says it (Test A, 2026-12-06).
-        assert app.output_manager.said == []
+        assert app.output_manager.said == ["It waits for your Y."]
 
     @pytest.mark.parametrize(
         "reply",
@@ -821,7 +826,7 @@ class TestQuietReminders:
         assert handled.await_count == 2
         assert app.output_manager.said == ["Let me check on it."]
 
-    def test_a_card_that_appears_is_news(self, two, model):
+    def test_reminders_under_the_card_stay_away_from_the_model(self, two, model):
         app, update, _ = two
         _real_acts(app)
         model.reply = {"action": "respond", "output": "It waits for your Y."}
@@ -833,7 +838,9 @@ class TestQuietReminders:
             await _signal(app, _tail(_ASKS, "r3"))
 
         asyncio.run(run())
-        assert ["NOTHING_NEW" in c for c in model.contexts] == [False, False, True]
+        # Under the card the reminders do not reach the model (Test A,
+        # 2026-12-07, third run); the card says what waits.
+        assert ["NOTHING_NEW" in c for c in model.contexts] == [False]
         assert app.output_manager.said == [], "the card says it"
 
     def test_a_password_popup_is_news(self, two, model, monkeypatch):

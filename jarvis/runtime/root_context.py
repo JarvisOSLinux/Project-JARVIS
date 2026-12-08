@@ -2,17 +2,21 @@
 
 from __future__ import annotations
 
+import functools
 import json
 import os
 import re
 import secrets
 import time
 from datetime import datetime
+from datetime import time as dt_time
+from datetime import timedelta
 from logging import Logger
 from typing import Any, Dict, List, Optional, Sequence
 
 from ..config import Config
 from ..core.skill_store import load_skill
+from ..dispatch import dmcp_registry
 from . import action_events, attachments, turns
 
 # ACTIONS_IN_THIS_CHAT: a chat's finished actions on every ROOT turn (#357).
@@ -242,9 +246,95 @@ def now_line(now: Optional[datetime] = None) -> str:
     offset = moment.strftime("%z")
     offset = f"UTC{offset[:3]}:{offset[3:]}" if offset else ""
     zone = ", ".join(z for z in (_zone_name() or moment.tzname() or "", offset) if z)
-    return f"NOW: {moment.strftime('%A %Y-%m-%d %H:%M')}" + (
-        f" ({zone})" if zone else ""
+    start, end = _today(moment, local=now is None)
+    return (
+        f"NOW: {moment.strftime('%A %Y-%m-%d %H:%M')}"
+        + (f" ({zone})" if zone else "")
+        + f"; today runs from {start.isoformat()} to {end.isoformat()}"
     )
+
+
+def _today(moment: datetime, local: bool) -> tuple[datetime, datetime]:
+    """Today's midnights with their offsets, the next one's after any DST change.
+
+    Asked about "today" in Outlook (2026-12-07) the model sent midnight to
+    midnight in UTC, 16:00 the day before to 16:00 in Los Angeles.
+    """
+    start = datetime.combine(moment.date(), dt_time())
+    end = start + timedelta(days=1)
+    if local:
+        return start.astimezone(), end.astimezone()
+    return start.replace(tzinfo=moment.tzinfo), end.replace(tzinfo=moment.tzinfo)
+
+
+INSTALLED_SHOWN = 40
+INSTALLED_SUMMARY_CHARS = 160
+_installed: Dict[str, Any] = {"key": None, "block": ""}
+
+
+@functools.lru_cache(maxsize=1)
+def _installed_dirs() -> tuple:
+    return tuple(dmcp_registry._install_dirs())
+
+
+def _summary(manifest: Dict[str, Any]) -> str:
+    for key in ("summary", "tagline", "description"):
+        text = " ".join(str(manifest.get(key) or "").split())
+        if text:
+            break
+    else:
+        text = ", ".join(str(k) for k in manifest.get("keywords") or [])
+    if len(text) > INSTALLED_SUMMARY_CHARS:
+        text = text[: INSTALLED_SUMMARY_CHARS - 1].rstrip() + "…"
+    return text
+
+
+def installed_servers() -> str:
+    """INSTALLED_SERVERS: what is installed here, on every ROOT turn (#351).
+
+    Asked what was on sale from the user's Steam wishlist, the model searched
+    for "web search" and answered from SteamDB's sales with no word of the
+    wishlist, while the Steam server, installed, has a wishlist tool (Test A,
+    2026-12-07, third run). Nothing in its context said what was installed.
+    """
+    dirs = _installed_dirs()
+    key = []
+    for d in dirs:
+        try:
+            key.append((str(d), d.stat().st_mtime_ns))
+        except OSError:
+            key.append((str(d), None))
+    if key == _installed["key"]:
+        return _installed["block"]
+    servers: Dict[str, str] = {}
+    for d in dirs:
+        try:
+            entries = sorted(p for p in d.iterdir() if p.is_dir())
+        except OSError:
+            continue
+        for entry in entries:
+            try:
+                with open(entry / "manifest.json") as f:
+                    manifest = json.load(f)
+            except (OSError, ValueError):
+                continue
+            if isinstance(manifest, dict):
+                servers.setdefault(
+                    str(manifest.get("id") or entry.name), _summary(manifest)
+                )
+    block = ""
+    if servers:
+        ids = sorted(servers)
+        lines = [
+            "INSTALLED_SERVERS (on this computer already; when one fits, read its "
+            "tools with get_server_docs before searching for or installing another):"
+        ]
+        lines += [f"  {sid}: {servers[sid]}" for sid in ids[:INSTALLED_SHOWN]]
+        if len(ids) > INSTALLED_SHOWN:
+            lines.append(f"  … and {len(ids) - INSTALLED_SHOWN} more")
+        block = "\n".join(lines)
+    _installed.update(key=key, block=block)
+    return block
 
 
 def this_turn_line(app: Any) -> str:
@@ -290,6 +380,10 @@ def build_root_context(
         for c in constraints:
             lines.append(f"  #{c['id']}: {c['text']}")
         parts.append("\n".join(lines))
+
+    installed = installed_servers()
+    if installed:
+        parts.append(installed)
 
     active_goals = app.goals.get_context()
     if active_goals:
