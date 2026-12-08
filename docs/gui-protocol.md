@@ -348,10 +348,12 @@ The `/status` health check, as data.
  "timeout": 0}
 {"type": "confirmation_list", "confirmations": [
   {"id": "b7c3fdb5", "tool_names": ["…"], "tool_lines": ["…"], "created_at": 1792732504.0,
-   "session_id": "a1b2c3d4", "goal_description": "clean up /tmp"}]}
+   "session_id": "a1b2c3d4", "chat_session": "110d5048-…", "goal_description": "clean up /tmp"}]}
 ```
 
-`timeout: 0` means the request waits until someone answers it.
+`timeout: 0` means the request waits until someone answers it. In
+`confirmation_list`, `session_id` is the request (goal) the confirmation
+belongs to and `chat_session` the chat it was asked in (`null` when unknown).
 
 ### Sessions
 

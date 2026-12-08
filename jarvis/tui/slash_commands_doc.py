@@ -123,6 +123,13 @@ EXTRA_KEYBOARD_HELP: tuple[tuple[str, str], ...] = (
         "Esc goes back to typing. Clicking a block's title folds it too.",
     ),
     (
+        "In the confirmations panel",
+        "Tab reaches it, under the sessions. Up/Down choose a task, y approves "
+        "its confirmation, n denies it, Space marks a task and Enter approves "
+        "the marked ones and denies the rest; Left/Right switch between All and "
+        "This session; Esc goes back to typing.",
+    ),
+    (
         "Esc",
         "Close the suggestion list; in the help, clear the search, then close it; "
         "on an empty input while JARVIS works, stop it (/stop).",

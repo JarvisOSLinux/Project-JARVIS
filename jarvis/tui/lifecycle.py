@@ -8,6 +8,8 @@ from typing import Any
 from rich.text import Text
 from textual.widgets import Input
 
+from .confirmations_panel import watch_confirmations
+
 
 def on_mount(app: Any) -> None:
     app.title = "JARVIS"
@@ -51,6 +53,7 @@ async def start_jarvis(app: Any, logger: Any) -> None:
 
     if hasattr(jarvis, "confirmation"):
         jarvis.confirmation.set_tui_callback(app._tui_confirm)
+        watch_confirmations(app)
 
     # Kick off the engine's event loop as an async task.
     app._jarvis_task = asyncio.create_task(app._run_engine(), name="jarvis-run")
