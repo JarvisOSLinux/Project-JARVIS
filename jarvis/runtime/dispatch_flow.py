@@ -10,6 +10,8 @@ import uuid
 from logging import Logger
 from typing import Any, Optional
 
+import jsonschema
+
 from ..config import Config
 from ..core.command_parser import VALID_ACTIONS
 from ..core.threat_level import ThreatLevel, classify
@@ -582,6 +584,40 @@ def _missing_params(task: dict[str, Any], meta: dict[str, Any]) -> str:
     )
 
 
+def _bad_params(task: dict[str, Any], meta: dict[str, Any]) -> str:
+    """The refusal for a call its tool's schema rejects, or "".
+
+    In session 43940ebc (2026-11-20) the model filled optional parameters
+    with false or "", and 7 Microsoft 365 calls came back "Input validation
+    error", some only after the user had approved them (#349).
+    """
+    missing = _missing_params(task, meta)
+    if missing:
+        return missing
+    schema = meta.get("inputSchema")
+    if not isinstance(schema, dict):
+        return ""
+    params = task.get("params") if isinstance(task.get("params"), dict) else {}
+    try:
+        checker = jsonschema.validators.validator_for(schema)
+        checker.check_schema(schema)
+        errors = list(checker(schema).iter_errors(params))
+    except Exception:  # a schema we cannot read refuses nothing; the server judges
+        return ""
+    if not errors:
+        return ""
+    found = [
+        f"{'.'.join(map(str, e.absolute_path)) or 'params'}: {e.message[:200]}"
+        for e in errors[:5]
+    ]
+    return (
+        f"Dispatch refused: {task.get('server', '?')}.{task.get('tool', '?')}'s "
+        f"parameters do not match its schema ({'; '.join(found)}). Nothing in "
+        "this batch was sent. Leave out an optional parameter rather than send "
+        'false, "" or null, and send it again.'
+    )
+
+
 async def _refuse_forbidden(
     app: Any, logger: Logger, tasks: list[dict[str, Any]]
 ) -> tuple[str, list[dict[str, Any]]]:
@@ -589,7 +625,7 @@ async def _refuse_forbidden(
 
     Every task is checked before any is sent, so the whole batch is refused,
     not part of it: a server that is not installed, a tool it does not
-    list, a required parameter left out, or a FORBIDDEN tool. Each would
+    list, parameters its schema rejects, or a FORBIDDEN tool. Each would
     otherwise reach the user as an approval card for a call that cannot work.
     """
     metas: list[dict[str, Any]] = []
@@ -611,12 +647,12 @@ async def _refuse_forbidden(
             logger.warning(f"JARVIS: Dispatch refused, no such tool: {named}")
             emit_activity(app, f"Refused: no tool {named}", kind="dispatch")
             return unknown, metas
-        lacking = _missing_params(task, tool_meta)
+        lacking = _bad_params(task, tool_meta)
         if lacking:
             named = f"{task.get('server', '?')}.{task.get('tool', '?')}"
-            logger.warning(f"JARVIS: Dispatch refused, parameters missing: {named}")
+            logger.warning(f"JARVIS: Dispatch refused, parameters rejected: {named}")
             emit_activity(
-                app, f"Sent back: {named} is missing parameters", kind="dispatch"
+                app, f"Sent back: {named}'s parameters do not fit", kind="dispatch"
             )
             return lacking, metas
         if (

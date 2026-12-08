@@ -207,6 +207,32 @@ class TestRefusedBeforeAsking:
         assert app.confirmation.asked is None
         assert app.dispatch.sent is None
 
+    def test_an_optional_parameter_sent_as_false(self, send):
+        # #349: "Expected string, received boolean", after the user approved.
+        app, result = send(_shell("run_job", command="yay -R pfetch", job=False))
+        assert "job: False is not of type 'string'" in result["error"]
+        assert 'rather than send false, "" or null' in result["error"]
+        assert app.confirmation.asked is None
+        assert app.dispatch.sent is None
+
+    def test_what_the_schema_allows_is_not_refused(self):
+        schema = {
+            "type": "object",
+            "properties": {"mode": {"enum": ["a", "b"]}},
+            "additionalProperties": False,
+        }
+        task = {"server": "s", "tool": "t", "params": {"mode": "a"}}
+        assert dispatch_flow._bad_params(task, {"inputSchema": schema}) == ""
+        task["params"] = {"mode": "c", "extra": 1}
+        refused = dispatch_flow._bad_params(task, {"inputSchema": schema})
+        assert "'extra' was unexpected" in refused
+        assert "mode: 'c' is not one of ['a', 'b']" in refused
+
+    def test_a_schema_that_does_not_read_refuses_nothing(self):
+        task = {"server": "s", "tool": "t", "params": {"x": 1}}
+        broken = {"inputSchema": {"type": "nonsense"}}
+        assert dispatch_flow._bad_params(task, broken) == ""
+
     def test_a_call_with_everything_still_reaches_the_card(self, send):
         app, result = send(_shell("run_job", command="yay -R pfetch", job="rm"))
         assert result.get("awaiting_confirmation") is True

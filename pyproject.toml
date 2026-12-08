@@ -37,6 +37,8 @@ dependencies = [
     # Core dependencies - required for basic functionality
     "python-dotenv>=1.1.1",
     "mcp[cli]>=1.13.1",
+    # A tool call checked against its inputSchema before the card (#349).
+    "jsonschema>=4.20.0",
     "httpx>=0.28.1",
     "pathspec>=0.12.1",
     # The text of a PDF the user attaches (runtime/attachments.py).
