@@ -11,7 +11,7 @@ from typing import List
 
 from ..config import Config
 from ..core.logger import get_logger
-from ..llm import runner
+from ..llm import models, runner
 
 logger = get_logger(__name__)
 
@@ -26,8 +26,12 @@ class LlamaEmbeddings:
         model: str | None = None,
         base_url: str | None = None,
     ):
-        self.model = model or Config.EMBED_MODEL
         base_url = base_url or Config.EMBED_URL
+        self.model = model or Config.EMBED_MODEL
+        if not base_url:
+            # A jarvis.conf from the Ollama days still says "nomic-embed-text",
+            # which llama-server cannot load (#347).
+            self.model = models.registry_embed_spec(self.model) or self.model
         self._server = (
             None
             if base_url

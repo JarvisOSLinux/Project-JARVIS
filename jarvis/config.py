@@ -25,6 +25,7 @@ def template_values() -> dict:
 EARLIER_TEMPLATE_DEFAULTS = {
     "CONFIRMATION_TIMEOUT": {"30"},
     "RESET_HISTORY_AFTER_RESPONSE": {"true"},
+    "LOG_FILE": {""},
 }
 
 
