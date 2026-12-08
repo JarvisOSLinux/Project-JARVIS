@@ -43,6 +43,18 @@ def _no_installed_servers(monkeypatch):
     )
 
 
+@pytest.fixture(autouse=True)
+def _no_llama_server(monkeypatch):
+    """No test starts llama-server or downloads its model (#352).
+
+    An unpatched embeddings setup pulled nomic-embed-text (~146 MB) into the
+    test HOME and left a llama-server running after the run. With no binary
+    found, `_spawn` stops before `models.ensure`, as on CI. Tests of the runner
+    patch `find_binary` themselves.
+    """
+    monkeypatch.setattr("jarvis.llm.runner.find_binary", lambda: None)
+
+
 @pytest.fixture
 def temp_env_file():
     """Create a temporary .env file for testing"""
