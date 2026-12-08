@@ -119,10 +119,10 @@ INIT = "Signal window (last 1):\n[10:00:00] PID 7 INIT notion/login {}\n"
 
 
 @pytest.mark.unit
-def test_the_direct_dispatch_path_records_the_tool(monkeypatch):
+def test_the_direct_dispatch_path_records_the_tool(tmp_path, monkeypatch):
     app = SimpleNamespace(
         dispatch=SimpleNamespace(is_connected=True),
-        goals=SimpleNamespace(get_active_goals=lambda: []),
+        goals=GoalManager(archive_dir=str(tmp_path)),
     )
     monkeypatch.setattr(
         dispatch_flow, "dispatch_send", AsyncMock(return_value={"output": INIT})

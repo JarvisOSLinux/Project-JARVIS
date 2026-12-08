@@ -42,7 +42,11 @@ def _app():
             ),
             send_tasks=AsyncMock(),
         ),
-        goals=SimpleNamespace(get_active_goals=lambda: [], record_dispatch=Mock()),
+        goals=SimpleNamespace(
+            get_active_goals=lambda: [],
+            add_goal=lambda *a, **k: SimpleNamespace(id="g1"),
+            record_dispatch=Mock(return_value=1),
+        ),
         output_manager=Mock(),
         _act_on_root_response=AsyncMock(),
         _signal_ledger=(set(), {}),
