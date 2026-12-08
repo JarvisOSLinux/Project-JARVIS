@@ -24,7 +24,9 @@ messages told the calendar. Now:
 - a reply written while news for its request came in is held, and the turn
   that answers the news gets it (`hold_draft`, `take_draft`): Test A showed
   "the y is queued" after it had gone through, and "I need that sign-in
-  result" after it had come;
+  result" after it had come. So is a step that does something (`hold_step`):
+  its third run wrote a second "y" for pacman as pacman finished. If the news
+  needed no turn, the reply is shown and the step taken as written;
 - a turn its own task, card or setup started is kept to its request
   (`only_for`): told so in every context it builds, it may not check or end
   another request, which gets turns of its own. A turn for the user's message
@@ -291,7 +293,10 @@ async def deliver(
                     logger.error(f"JARVIS: a signal turn failed: {e}", exc_info=e)
         # The news a held reply waited for was dropped unanswered (a result
         # the model had already read): nothing newer stands against it.
-        _show_held(app, logger, goal_id)
+        try:
+            await _show_held(app, logger, goal_id, lane)
+        except Exception as e:
+            logger.error(f"JARVIS: a held step failed: {e}", exc_info=e)
     finally:
         lane.draining = False
         lane.pending = []
@@ -302,12 +307,15 @@ async def deliver(
 
 
 @dataclass
-class _Draft:
+class Draft:
+    """A reply, or a step (the model's whole response), held for the news."""
+
     output: str
     goal_updates: List[Any]
+    step: Optional[Dict[str, Any]] = None
 
 
-def _drafts(app: Any) -> Dict[str, _Draft]:
+def _drafts(app: Any) -> Dict[str, Draft]:
     drafts = getattr(app, "_held_drafts", None)
     if drafts is None:
         drafts = app._held_drafts = {}
@@ -343,13 +351,24 @@ def hold_draft(app: Any, output: str, goal_updates: List[Any]) -> None:
     """Keep the turn's reply for the turn that answers the news."""
     goal_id = _TURN_FOR.get()
     if goal_id:
-        _drafts(app)[goal_id] = _Draft(output, list(goal_updates or []))
+        _drafts(app)[goal_id] = Draft(output, list(goal_updates or []))
 
 
-def take_draft(app: Any, goal_id: Optional[str]) -> Optional[str]:
-    """The request's held reply, once."""
-    draft = _drafts(app).pop(goal_id, None) if goal_id else None
-    return draft.output if draft is not None else None
+def hold_step(app: Any, step: Dict[str, Any], shown: str) -> None:
+    """Keep the turn's step, unrun, for the turn that answers the news.
+
+    Test A (2026-12-07, third run): pacman's end and the "y"'s result came in
+    while the model wrote a second "y" for pacman; a step written before its
+    news is as stale as a reply, and a second "y" is a card and a password.
+    """
+    goal_id = _TURN_FOR.get()
+    if goal_id:
+        _drafts(app)[goal_id] = Draft(shown, [], step=dict(step))
+
+
+def take_draft(app: Any, goal_id: Optional[str]) -> Optional[Draft]:
+    """The request's held reply or step, once."""
+    return _drafts(app).pop(goal_id, None) if goal_id else None
 
 
 @contextmanager
@@ -362,11 +381,22 @@ def carrying(on: bool) -> Iterator[None]:
         _CARRYING.reset(token)
 
 
-def _show_held(app: Any, logger: Logger, goal_id: str) -> None:
+async def _show_held(app: Any, logger: Logger, goal_id: str, lane: _Lane) -> None:
     from .root_actions import show_reply
 
     draft = _drafts(app).pop(goal_id, None)
     if draft is None:
+        return
+    if draft.step is not None:
+        # Nothing newer stands against it, and nothing else would move the
+        # request on.
+        logger.info(
+            f"JARVIS: taking the step held for goal [{goal_id}]: the news it "
+            "waited for needed no turn"
+        )
+        async with _the_turn(app, goal_id, lane, True):
+            with carrying(True):
+                await app._act_on_root_response(draft.step)
         return
     logger.info(
         f"JARVIS: showing the reply held for goal [{goal_id}]: the news it "

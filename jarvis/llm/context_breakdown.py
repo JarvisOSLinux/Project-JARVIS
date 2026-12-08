@@ -38,6 +38,7 @@ _PART_OF_LABEL = {
     "ACTIVE_SERVER_DOCS": "Tool docs",
     "TOOLS_AFTER_SIGN_IN": "Tool docs",
     "SKILL": "Tool docs",
+    "INSTALLED_SERVERS": "Tool docs",
     "SEARCH_RESULTS": "Search results",
     "RELEVANT MEMORIES": "Memories",
     "GOALS": "Goals",

@@ -52,6 +52,14 @@ VALID_ACTIONS = {
 _PARSERS = {}
 
 
+def _bare_dispatch(response: Dict[str, Any]) -> bool:
+    """A reply that is a tool call, or a list of them, without its action."""
+    if response.get("server") and response.get("tool"):
+        return True
+    tasks = response.get("tasks")
+    return isinstance(tasks, list) and bool(tasks)
+
+
 def _parser(action_name):
     """Register a static parse method for an action type."""
 
@@ -68,6 +76,15 @@ class TaskParser:
     @staticmethod
     def parse(response: Dict[str, Any]) -> Dict[str, Any]:
         action = response.get("action")
+        if action is None and _bare_dispatch(response):
+            # All four unusable replies of Test A (2026-12-07, third run) were
+            # one tool call, or a task list, with no "action" around it.
+            response = {
+                **response,
+                "action": "dispatch",
+                "tasks": response.get("tasks") or [response],
+            }
+            action = "dispatch"
 
         if action not in VALID_ACTIONS:
             logger.warning(f"TaskParser: Unknown action '{action}'")
