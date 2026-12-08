@@ -157,6 +157,7 @@ class _Confirmation(ConfirmationManager):
 
     async def request_confirmation(self, *args, **kwargs):
         self.asked = kwargs.get("tasks")
+        self.details = kwargs.get("tools_needing_confirmation")
 
 
 @pytest.fixture
@@ -253,6 +254,61 @@ class TestRefusedBeforeAsking:
             _shell("run_job", command="yay -R --noconfirm pfetch", job="remove"),
         )
         assert len(app.confirmation.asked) == 2
+
+
+# --- a call the chat already made (#350) ---------------------------------------
+
+
+@pytest.mark.unit
+class TestDoneBefore:
+    """Session 43940ebc: two calendar events created at 06:37 were asked for
+    again at 07:22, twice each; the user caught it."""
+
+    def _app(self, done):
+        from jarvis.sessions.block_log import BlockLog
+
+        app = type("App", (), {})()
+        app.dispatch, app.confirmation = _Adapter(), _Confirmation()
+        app.sessions = type("S", (), {"current_id": "s1", "blocks": BlockLog()})()
+        for task, status in done:
+            app.sessions.blocks.append(
+                "s1",
+                {
+                    "kind": "tool",
+                    "title": action_events.tool_title(task),
+                    "detail": action_events.tool_detail(task["params"]),
+                    "servers": [task["server"]],
+                    "status": status,
+                    "at": 1_700_000_000,
+                },
+            )
+        return app
+
+    def _send(self, app, task):
+        return asyncio.run(dispatch_flow.dispatch_send(app, _LOG, [dict(task)]))
+
+    def test_the_model_is_told_first_then_the_card_says_so(self, send):
+        task = _shell("run_job", command="yay -S pfetch", job="add")
+        app = self._app([(task, "ok")])
+        first = self._send(app, task)
+        assert first["error"].startswith("ALREADY_DONE: in this chat")
+        assert app.confirmation.asked is None, "the user was asked first"
+        second = self._send(app, task)
+        assert second.get("awaiting_confirmation") is True
+        (detail,) = app.confirmation.details
+        assert "already done at" in cm.confirmation_line(detail)
+        assert "approving does it again" in cm.describe_tool_call(detail)
+
+    def test_a_call_that_failed_before_is_not_flagged(self, send):
+        task = _shell("run_job", command="yay -S pfetch", job="add")
+        app = self._app([(task, "failed")])
+        assert self._send(app, task).get("awaiting_confirmation") is True
+
+    def test_other_parameters_are_not_flagged(self, send):
+        done = _shell("run_job", command="yay -S pfetch", job="add")
+        app = self._app([(done, "ok")])
+        other = _shell("run_job", command="yay -S fastfetch", job="add")
+        assert self._send(app, other).get("awaiting_confirmation") is True
 
 
 # --- one waiting card per request ---------------------------------------------

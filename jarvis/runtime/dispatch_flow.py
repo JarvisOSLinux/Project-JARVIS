@@ -6,6 +6,7 @@ import json
 import os
 import re
 import shlex
+import time
 import uuid
 from logging import Logger
 from typing import Any, Optional
@@ -450,6 +451,10 @@ async def dispatch_send(
     if not tools_needing_confirmation:
         return await app.dispatch.send_tasks(approved_tasks, session_id=session_id)
 
+    repeat = _done_before(app, session_id, tools_needing_confirmation, fingerprint)
+    if repeat:
+        return {"error": repeat}
+
     request_id = str(uuid.uuid4())[:8]
     notification_silent = tools_needing_confirmation[0].get(
         "notification_silent",
@@ -615,6 +620,56 @@ def _bad_params(task: dict[str, Any], meta: dict[str, Any]) -> str:
         f"parameters do not match its schema ({'; '.join(found)}). Nothing in "
         "this batch was sent. Leave out an optional parameter rather than send "
         'false, "" or null, and send it again.'
+    )
+
+
+def _done_before(
+    app: Any, goal_id: Optional[str], details: list[dict[str, Any]], fingerprint: Any
+) -> str:
+    """The note for a call that already succeeded in this chat, or "".
+
+    In session 43940ebc (2026-11-20) JARVIS asked to create two calendar
+    events it had created 45 minutes before, twice each; the user caught it
+    (#350). The model is told first; sent again, the card says so.
+    """
+    goal = app.goals.get_goal(goal_id) if goal_id else None
+    chat = getattr(goal, "chat_session", None) or getattr(
+        getattr(app, "sessions", None), "current_id", None
+    )
+    log = getattr(getattr(app, "sessions", None), "blocks", None)
+    if not chat or log is None:
+        return ""
+    done = {
+        (tuple(b.get("servers") or ()), b.get("title"), b.get("detail")): b.get("at")
+        for b in log.read(chat, 200)
+        if b.get("kind") == "tool" and b.get("status") == "ok"
+    }
+    found = []
+    for detail in details:
+        task = detail["task"]
+        at = done.get(
+            (
+                (task.get("server"),),
+                action_events.tool_title(task),
+                action_events.tool_detail(task.get("params")),
+            )
+        )
+        if at:
+            when = time.strftime("%H:%M", time.localtime(at))
+            detail["note"] = f"already done at {when}; approving does it again"
+            found.append(f"{detail['tool_name']} succeeded at {when}")
+    told = getattr(app, "_told_done_before", None)
+    if told is None:
+        told = app._told_done_before = set()
+    key = fingerprint or _batch_fingerprint([d["task"] for d in details])
+    if not found or key in told:
+        return ""
+    told.add(key)
+    return (
+        f"ALREADY_DONE: in this chat {'; '.join(found)}, with the same "
+        "parameters. Nothing was sent and the user was not asked. If it must "
+        "be done again, send the same batch again (the approval card will say "
+        "it was done before) and tell the user why; otherwise drop it."
     )
 
 
