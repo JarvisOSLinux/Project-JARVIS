@@ -13,7 +13,7 @@ from typing import Any, Dict, List, Optional, Sequence
 
 from ..config import Config
 from ..core.skill_store import load_skill
-from . import action_events, attachments
+from . import action_events, attachments, turns
 
 # ACTIONS_IN_THIS_CHAT: a chat's finished actions on every ROOT turn (#357).
 # The exchanges kept in full hold a tool's answer for three turns; after that
@@ -247,6 +247,24 @@ def now_line(now: Optional[datetime] = None) -> str:
     )
 
 
+def this_turn_line(app: Any) -> str:
+    """THIS_TURN, in a turn kept to one request while others are open, else ""."""
+    goal_id = turns.only_for()
+    goals = getattr(app, "goals", None)
+    if not goal_id or goals is None:
+        return ""
+    goal = goals.get_goal(goal_id)
+    others = [g for g in goals.get_active_goals() if g.id != goal_id]
+    if goal is None or not others:
+        return ""
+    return (
+        f"THIS_TURN: for request {goal_id} ({json.dumps(goal.description)}) only, "
+        "which its own task, card or setup woke. The other open requests get "
+        "turns of their own when their results come: do not check, answer or "
+        "end them here."
+    )
+
+
 def build_root_context(
     app: Any,
     logger: Logger,
@@ -276,6 +294,9 @@ def build_root_context(
     active_goals = app.goals.get_context()
     if active_goals:
         parts.append(f"GOALS: {json.dumps(_with_cards(app, active_goals))}")
+    kept = this_turn_line(app)
+    if kept:
+        parts.append(kept)
 
     session = getattr(app.sessions, "current", None)
     if session is not None:

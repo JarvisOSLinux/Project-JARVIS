@@ -810,10 +810,11 @@ class TestQuietReminders:
         app, update, _ = two
         _real_acts(app)
         handled = AsyncMock()
-        monkeypatch.setattr(root_actions, "_handle_status", handled)
+        # Not a status check: in a reminder turn that ends the turn (2026-12-07).
+        monkeypatch.setattr(root_actions, "_handle_search_tools", handled)
         model.reply = {
-            "action": "status",
-            "goal_id": update.id,
+            "action": "search_tools",
+            "capability": "package manager",
             "comment": "Let me check on it.",
         }
         self._run(app, _tail(_SYNCING), _tail(_SYNCING, "r2"))
