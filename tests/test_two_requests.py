@@ -142,6 +142,19 @@ class TestEachRequestItsOwnCard:
         asyncio.run(dispatch_flow.dispatch_execute_tasks(app, _LOG, [_YES], 0))
         assert calls == [wishlist.id]
 
+    def test_with_no_request_open_the_dispatch_gets_one(self, tmp_path, monkeypatch):
+        # #356: the send went out with session_id None, so its pids linked to
+        # nothing and its blocks never closed.
+        goals = GoalManager(archive_dir=str(tmp_path))
+        app = _App(goals)
+        monkeypatch.setattr(dispatch_flow, "emit_activity", lambda *a, **k: None)
+        calls = _sent(monkeypatch)
+        asyncio.run(dispatch_flow.dispatch_execute_tasks(app, _LOG, [_YES], 0))
+        (goal,) = goals.get_active_goals()
+        assert calls == [goal.id]
+        assert goal.chat_session == "s1"
+        assert "send_input" in goal.description
+
     def test_a_dispatch_reply_keeps_its_own_turns_request_open(self, two):
         app, update, wishlist = two
         updates = [

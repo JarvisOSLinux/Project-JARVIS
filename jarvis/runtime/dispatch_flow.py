@@ -825,12 +825,20 @@ async def dispatch_execute_tasks(
     if await _serve_job_reads(app, logger, tasks, depth):
         return
 
-    goal = turns.working_for(app)
-    goal_id = goal.id if goal else None
-
     fingerprint = _batch_fingerprint(tasks)
     if _already_asked(app, logger, tasks, fingerprint):
         return
+
+    goal = turns.working_for(app)
+    if goal is None:
+        # With no request open the send went out with no session_id: its pids
+        # linked to nothing and its blocks never closed (#356).
+        sessions = getattr(app, "sessions", None)
+        goal = app.goals.add_goal(
+            "; ".join(_step(t) for t in tasks),
+            chat_session=getattr(sessions, "current_id", None),
+        )
+    goal_id = goal.id
 
     # Per-goal repeat/progress guard (#205). This choke point sees every ROOT
     # dispatch; count identical (server, tool, params) dispatches within the
