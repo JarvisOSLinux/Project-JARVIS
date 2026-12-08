@@ -202,8 +202,8 @@ class Config:
         "yes",
         "on",
     )
-    # Let the model speak at a running task's reminder that shows nothing new
-    # since the last one. Off, such a turn may still act, and says nothing.
+    # Let the model speak at every reminder of a running task. Off, a reminder
+    # turn may still act, and speaks only once the task has gone quiet.
     PROGRESS_MESSAGES = os.getenv("PROGRESS_MESSAGES", "false").lower() in (
         "1",
         "true",

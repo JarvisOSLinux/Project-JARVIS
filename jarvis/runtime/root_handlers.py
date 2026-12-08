@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import time
 from dataclasses import dataclass
 from logging import Logger
 from typing import Any, Callable, Sequence
@@ -29,6 +30,7 @@ from .root_context import (
     format_server_docs,
     now_line,
     required_config_keys,
+    this_turn_line,
     use_docs_now,
 )
 from .session_commands import handle_slash_command, session_reply
@@ -353,6 +355,9 @@ def _note_signal(
         askpass.task_ended(pid)
         newest.pop(pid, None)
         _reminders_shown(app).pop(pid, None)
+        _quiet_checks(app).pop(pid, None)
+        _unread(app).discard(pid)
+        _spoke_when_quiet(app).discard(pid)
         return lambda: False
     if kind != "REMIND" or pid is None:
         return lambda: False
@@ -474,8 +479,10 @@ def _results_nobody_waits_for(
     had ended; its result started a turn with no request to answer, and the
     model went and listed the user's Steam library (2026-11-30). Such a
     result now only reaches the screen, like a task a stop left running.
-    A reminder from one goes nowhere. Returns the signals of tasks JARVIS
-    did not send (a deferred request's timer), which still get a turn.
+    A reminder from one goes nowhere, and so does a result the model read
+    in a check of the request before it ended it. Returns the signals of
+    tasks JARVIS did not send (a deferred request's timer), which still get
+    a turn.
     """
     sent = getattr(app, "_pid_tools", None) or {}
     rest = []
@@ -487,6 +494,11 @@ def _results_nobody_waits_for(
         if str(item.outcome.get("type") or "").upper() not in _ENDS:
             continue
         sent.pop(pid, None)
+        if _result_read(app, item):
+            # Test A (2026-12-07): "list-calendars (microsoft-365) finished
+            # after its request had ended", under the answer that had read it.
+            logger.info(f"JARVIS: pid {pid} ended; its request read it and ended")
+            continue
         word = _ENDED_AS.get(action_events.outcome(item.outcome)[0], "failed")
         text = f"{_task_title(app, pid)} {word} after its request had ended."
         logger.info(f"JARVIS: pid {pid} ended with no request waiting: {text}")
@@ -577,6 +589,88 @@ def _reminders_shown(app: Any) -> dict:
     return shown
 
 
+# A reminder with nothing new reaches the model again only after these gaps,
+# doubling from the first to the last and starting over at news. Yakup's
+# 2026-12-05 password wait: 742 such reminders in 12 hours, each a model call,
+# until NVIDIA answered 429; this makes it about 30.
+QUIET_CHECK_FIRST_SECONDS = 60
+QUIET_CHECK_MAX_SECONDS = 1800
+
+
+def _quiet_checks(app: Any) -> dict:
+    """PID -> (when its next quiet reminder reaches the model, the gap before it)."""
+    checks = getattr(app, "_quiet_checks", None)
+    if checks is None:
+        checks = app._quiet_checks = {}
+    return checks
+
+
+def _unread(app: Any) -> set:
+    """PIDs whose news the model has not read: it could not be reached."""
+    unread = getattr(app, "_unread_reminders", None)
+    if unread is None:
+        unread = app._unread_reminders = set()
+    return unread
+
+
+def _quiet_check_due(app: Any, pids: list) -> bool:
+    """True when a reminder with nothing new should still reach the model.
+
+    The model may still act on what it passed over (a "[Y/n]" it did not
+    answer) or see a job stuck, so it is asked now and then, less often the
+    longer nothing changes.
+    """
+    now = time.monotonic()
+    checks = _quiet_checks(app)
+    if not any(checks.get(pid, (now, 0))[0] <= now for pid in pids):
+        return False
+    for pid in pids:
+        gap = checks.get(pid, (now, QUIET_CHECK_FIRST_SECONDS // 2))[1]
+        gap = min(gap * 2, QUIET_CHECK_MAX_SECONDS)
+        checks[pid] = (now + gap, gap)
+    return True
+
+
+def _news_now(app: Any, pids: list) -> None:
+    """News reached the model: the next quiet one waits the first gap."""
+    now = time.monotonic()
+    for pid in pids:
+        _quiet_checks(app)[pid] = (
+            now + QUIET_CHECK_FIRST_SECONDS,
+            QUIET_CHECK_FIRST_SECONDS,
+        )
+        _spoke_when_quiet(app).discard(pid)
+
+
+def _spoke_when_quiet(app: Any) -> set:
+    """PIDs whose job went quiet and was told of since its last news."""
+    spoke = getattr(app, "_spoke_when_quiet", None)
+    if spoke is None:
+        spoke = app._spoke_when_quiet = set()
+    return spoke
+
+
+def _may_speak(app: Any, pids: list, nothing_new: bool, asked: list[str]) -> bool:
+    """Whether a reminder turn's reply is shown with PROGRESS_MESSAGES off.
+
+    In Yakup's Test A (2026-12-06) pacman's progress bars changed at every
+    reminder, so each one was news, and the update said "87 of 202", then
+    "finished upgrading … running post-transaction hooks", then more, six
+    messages after the "y" where one was wanted. A job still printing is
+    working: its reply is not shown. One that has gone quiet may be waiting
+    on something, so it is told once, until it prints again; not when a card
+    or the password popup already asks the user, which say it themselves.
+    The model is asked either way and may act.
+    """
+    if not nothing_new or asked or password_wait.popup_notes(app, pids):
+        return False
+    spoke = _spoke_when_quiet(app)
+    if all(pid in spoke for pid in pids):
+        return False
+    spoke.update(pids)
+    return True
+
+
 def _card_note(asked: list[str]) -> str:
     """What a signal's turn is told while its request's card waits."""
     return (
@@ -632,6 +726,39 @@ async def _answer_signals(
         live = [i for i in live if i not in read]
         if not live:
             return
+    goal_id = getattr(owning_goal, "id", None)
+    # Read before the model answers: the user may decide meanwhile, and an
+    # answer written under the card must not send the same call again.
+    asked = turns.card_lines(app, goal_id)
+    pids = [i.signal.get("pid") for i in live]
+    if asked and not Config.PROGRESS_MESSAGES and all(_plain_reminder(i) for i in live):
+        # Under its request's card the turn may only wait or speak, and with
+        # progress messages off a reminder turn's words are not shown there:
+        # in Test A (2026-12-07, third run) two such turns took 17 and 42 s,
+        # and the Steam answer waited behind the second.
+        logger.info(
+            f"JARVIS: REMIND for pid(s) {pids} not put to the model: its "
+            "request's approval card waits, and nothing it could say would be "
+            "shown"
+        )
+        return
+    unread = _unread(app) & set(pids)
+    nothing_new = _shows_nothing_new(app, live, asked) and not unread
+    quiet = nothing_new and not Config.PROGRESS_MESSAGES
+    if quiet and not _quiet_check_due(app, pids):
+        logger.info(
+            f"JARVIS: REMIND for pid(s) {pids} shows nothing new; the model is "
+            "not asked until the next quiet check"
+        )
+        return
+    if not nothing_new:
+        _news_now(app, [i.signal.get("pid") for i in live if _plain_reminder(i)])
+    hide = (
+        all(_plain_reminder(i) for i in live)
+        and not Config.PROGRESS_MESSAGES
+        and not _may_speak(app, pids, nothing_new, asked)
+    )
+    draft = turns.take_draft(app, goal_id)
     one = live[0] if len(live) == 1 else None
     outcomes = [i.outcome for i in live]
 
@@ -641,6 +768,9 @@ async def _answer_signals(
         if goal_ctx:
             parts.append(f"INTENT: {owning_goal.description}")
             parts.append(f"GOAL_STATE: {compact_payload_for_llm(goal_ctx)}")
+        kept = this_turn_line(app)
+        if kept:
+            parts.append(kept)
         actions = chat_actions(
             app,
             getattr(owning_goal, "chat_session", None)
@@ -686,10 +816,6 @@ async def _answer_signals(
     context += await _config_hint_for_signals(
         app, logger, outcomes, owning_goal, signal_text
     )
-    goal_id = getattr(owning_goal, "id", None)
-    # Read before the model answers: the user may decide meanwhile, and an
-    # answer written under the card must not send the same call again.
-    asked = turns.card_lines(app, goal_id)
     if asked:
         turns.ended_under_card(
             app,
@@ -734,12 +860,37 @@ async def _answer_signals(
             if str(i.signal.get("type") or "").upper() == "REMIND"
         ],
     )
-    quiet = _shows_nothing_new(app, live, asked) and not Config.PROGRESS_MESSAGES
-    if quiet:
+    if quiet and hide:
         context += (
             "\nNOTHING_NEW: these reminders show what the last ones did. Say "
             'nothing ({"action": "wait"}) unless something needs doing; a message '
             "would not be shown."
+        )
+    elif quiet:
+        context += (
+            "\nGONE_QUIET: the job has printed nothing since the last reminder. If "
+            "it waits on something, tell the user in a sentence what it waits on; "
+            'otherwise say nothing ({"action": "wait"}).'
+        )
+    elif hide:
+        context += (
+            "\nPROGRESS: the job is still working. A message would not be shown, "
+            "since progress messages are off: act only if something needs doing "
+            '(a question in the output is answered with a card), else {"action": '
+            '"wait"}.'
+        )
+    if draft is not None and draft.step is not None:
+        context += (
+            f"\nDRAFT_NOT_SENT: your step {draft.output} was not taken: what is "
+            "above came in while you wrote it. Take it again only if it still "
+            "needs doing now; otherwise carry on from what is above."
+        )
+    elif draft is not None:
+        context += (
+            f"\nDRAFT_NOT_SENT: your reply {json.dumps(draft.output)} was not "
+            "shown: what is above came in while you wrote it. Say what is true "
+            "now (respond), keeping what still holds, or carry on with the "
+            "request if it is not done."
         )
 
     response = await ask_llm(
@@ -757,7 +908,32 @@ async def _answer_signals(
             "newer reminder replaced it"
         )
         return
-    with turns.words_only(bool(asked)), turns.nothing_new(quiet):
+    if isinstance(response, dict) and response.get("unreachable"):
+        if not nothing_new:
+            # At 17:58 on 2026-12-05 pacman's "[Y/n]" came while no provider
+            # answered, and every later reminder showed the same, so it read
+            # as old news. It stays news until the model has read it; the
+            # user is told once that the model cannot be reached.
+            _unread(app).update(pids)
+            if unread:
+                logger.info(
+                    f"JARVIS: the model is still unreachable for pid(s) {pids}; "
+                    "the user was told the first time"
+                )
+                return
+            hide = False
+        else:
+            # A quiet check stays quiet, and the next one may still speak.
+            hide = True
+            _spoke_when_quiet(app).difference_update(pids)
+    else:
+        _unread(app).difference_update(pids)
+    with (
+        turns.words_only(bool(asked)),
+        turns.nothing_new(hide),
+        turns.carrying(draft is not None),
+        turns.answering_reminders(all(_plain_reminder(i) for i in live)),
+    ):
         await app._act_on_root_response(response)
 
 
@@ -854,7 +1030,7 @@ async def on_confirmation_response(
     if pending is None:
         return
     stop.claim_turn(app, pending.session_id)
-    async with turns.turn(app, pending.session_id):
+    async with turns.turn(app, pending.session_id, kept=True):
         await _resume_after_confirmation(app, logger, pending)
 
 
