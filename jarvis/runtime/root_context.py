@@ -481,7 +481,9 @@ def format_search_results(
             " read every summary rather than trusting the order"
         )
     lines = [heading + ":"]
-    for r in results:
+    # Installed first: with Microsoft 365 signed in and its calendar tools
+    # there, a calendar question installed CalDAV anyway (#351).
+    for r in sorted(results, key=lambda r: not r.get("installed")):
         sid = r.get("server_id", r.get("id", "unknown"))
         name = r.get("server_name", r.get("name", sid))
         desc = r.get("server_description", r.get("description", r.get("summary", "")))
@@ -501,7 +503,8 @@ def format_search_results(
         "\nChoose the server whose summary best fits the task."
         " Use get_server_docs to inspect an [INSTALLED] server,"
         " or install_server to add an [available] one."
-        " An available server may be a better fit than an installed one — read summaries carefully."
+        " Prefer an [INSTALLED] server that can do it; install another only"
+        " when none of them can, and ask the user first if they removed it."
     )
     return "\n".join(lines)
 
