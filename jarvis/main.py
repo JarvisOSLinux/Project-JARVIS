@@ -19,6 +19,7 @@ from .core import ComponentFactory
 from .core.logger import JarvisLogger, get_logger
 from .core.setup_queue import SetupQueue
 from .dispatch.event_merger import Event
+from .platform import engine_lock
 from .platform.ownership import report_foreign_files
 from .runtime import events as runtime_events
 from .runtime import io as runtime_io
@@ -66,6 +67,8 @@ class Jarvis:
         report_foreign_files(
             logger, (Config._DEFAULT_CONFIG_DIR, Config.JARVIS_DATA_DIR)
         )
+        # Before the components: they open the data folder's stores and sockets.
+        engine_lock.acquire(Config.JARVIS_DATA_DIR)
 
         self.components = ComponentFactory.create_all_components(
             text_mode=self.text_mode,

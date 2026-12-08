@@ -1416,6 +1416,18 @@ def _run_until_stopped(jarvis) -> None:
     os._exit(0)
 
 
+def _start_engine(**kwargs):
+    """A Jarvis engine, or exit 1 naming the engine that has the data folder."""
+    from .main import Jarvis
+    from .platform.engine_lock import EngineLockedError
+
+    try:
+        return Jarvis(**kwargs)
+    except EngineLockedError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        sys.exit(1)
+
+
 def main() -> None:
     """Main CLI entry point."""
     # Root never runs JARVIS on a user's files (2026-11-15: `jarvis providers
@@ -1438,8 +1450,6 @@ def main() -> None:
             )
             sys.exit(1)
 
-    from .main import Jarvis
-
     # No arguments or "run" — dual-input mode (voice + socket + optional stdin)
     if len(sys.argv) == 1 or (len(sys.argv) > 1 and sys.argv[1] == "run"):
         if len(sys.argv) > 1:
@@ -1460,7 +1470,7 @@ def main() -> None:
         print("  Press Ctrl+C to stop.\n")
 
         try:
-            jarvis = Jarvis()
+            jarvis = _start_engine()
             _run_until_stopped(jarvis)
         except KeyboardInterrupt:
             print("\nGoodbye.")
@@ -1487,7 +1497,7 @@ def main() -> None:
         print("Starting JARVIS interactive chat...")
         print("Type your messages. Press Ctrl+C to exit.\n")
         try:
-            jarvis = Jarvis(text_mode=True)
+            jarvis = _start_engine(text_mode=True)
             _run_until_stopped(jarvis)
         except KeyboardInterrupt:
             print("\nGoodbye.")
@@ -1583,7 +1593,7 @@ def main() -> None:
             sys.exit(1)
 
         message = " ".join(sys.argv[2:])
-        jarvis = Jarvis(text_mode=True)
+        jarvis = _start_engine(text_mode=True)
         jarvis.ask(message)
 
     elif command in ("provider", "llm-url", "api-key", "llm-config"):

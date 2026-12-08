@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import os
 import shutil
 import signal
@@ -44,6 +45,18 @@ class LinuxPlatform(BasePlatform):
     ) -> asyncio.AbstractServer:
         make_dirs(os.path.dirname(path))
         if os.path.exists(path):
+            try:
+                self.ipc_connect(path).close()
+            except OSError as e:
+                # Refused: left by an engine that stopped. Anything else (a full
+                # backlog gives EAGAIN, a timeout) still has a listener behind it.
+                live = e.errno not in (errno.ECONNREFUSED, errno.ENOENT, errno.ENOTSOCK)
+            else:
+                live = True
+            # Another user's socket is not one of our engines: replace it as
+            # before, so a squatter in a group-writable run dir cannot hold it.
+            if live and self.ipc_verify_owner(path):
+                raise OSError(errno.EADDRINUSE, f"{path} is in use; not replacing it")
             try:
                 os.unlink(path)
             except OSError:
