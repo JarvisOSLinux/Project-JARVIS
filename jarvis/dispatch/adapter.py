@@ -299,10 +299,11 @@ class DispatchAdapter:
         # this branch unreachable and every reply fell through to the text path
         # below (#240). Both are checked now because the spelling is an SDK
         # detail, not a contract we control.
+        structured = None
         for attr in ("structured_content", "structuredContent"):
             structured = getattr(result, attr, None)
             if structured is not None:
-                return structured
+                break
 
         if hasattr(result, "content") and result.content:
             texts = []
@@ -314,11 +315,28 @@ class DispatchAdapter:
             try:
                 parsed = json.loads(combined)
                 if isinstance(parsed, dict):
+                    # Merge structured content (e.g., {"pids": [...]}) into the
+                    # parsed text dict so callers get both.
+                    if structured is not None and isinstance(structured, dict):
+                        parsed = {**parsed, **structured}
                     return parsed
+                # Text parsed to non-dict (array, string, etc.) — if we have
+                # structured content, prefer it; otherwise wrap the parsed value.
+                if structured is not None and isinstance(structured, dict):
+                    return structured
                 return {"output": parsed}
             except (json.JSONDecodeError, ValueError):
+                # Text is not valid JSON. If we have structured content, prefer it
+                # (the text is likely a human-readable view like the signal window,
+                # not the actual tool result).
+                if structured is not None and isinstance(structured, dict):
+                    return structured
+                # No structured content — fall back to raw text
                 return {"output": combined}
 
+        # No content text; return structured content if present
+        if structured is not None and isinstance(structured, dict):
+            return structured
         return {"output": str(result)}
 
     # ------------------------------------------------------------------
