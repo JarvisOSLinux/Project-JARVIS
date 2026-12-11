@@ -22,7 +22,7 @@ logger = get_logger(__name__)
 PROVIDERS_VERSION = 2
 
 OLLAMA_LOCAL_URL = "http://localhost:11434"
-TYPES = ("llamacpp", "api", "lmstudio", "ollama-cloud")
+TYPES = ("llamacpp", "api", "lmstudio", "ollama-cloud", "freellmapi")
 KEY_REMOVED = "key removed: the address changed to another host, so add the key again"
 _OLLAMA_CLOUD_MODELS = "https://ollama.com/api/tags"
 
@@ -212,7 +212,7 @@ def list_providers() -> List[dict]:
 
 def add_provider(
     ptype: str,
-    model: str,
+    model: str = "",
     name: Optional[str] = None,
     url: Optional[str] = None,
     api_key: Optional[str] = None,
@@ -223,17 +223,21 @@ def add_provider(
     ptype = ptype.lower()
     if ptype not in TYPES:
         raise ValueError(
-            f"Unknown provider type '{ptype}'. Use 'llamacpp', 'api', 'lmstudio', or 'ollama-cloud'."
+            f"Unknown provider type '{ptype}'. Use 'llamacpp', 'api', 'lmstudio', 'ollama-cloud', or 'freellmapi'."
         )
 
     if url and url_error(url):
         raise ValueError(url_error(url))
 
-    if ptype in ("lmstudio", "ollama-cloud") and not url:
+    if ptype in ("lmstudio", "ollama-cloud", "freellmapi") and not url:
         url = default_url(ptype)
 
     if ptype in ("api", "lmstudio") and not url:
         raise ValueError("API/LM Studio providers require a url.")
+
+    # freellmapi doesn't require a model - it connects to any available model
+    if ptype != "freellmapi" and not model:
+        raise ValueError("model must be specified")
 
     data = load_providers()
     existing_names = [p.get("name") for p in data.get("providers", [])]
@@ -296,6 +300,11 @@ def move_provider(name: str, position: int) -> None:
 _DEFAULT_PORTS = {"http": 80, "https": 443}
 _DEFAULT_URLS = {"lmstudio": "http://localhost:1234/v1"}
 
+
+_DEFAULT_URLS = {
+    "lmstudio": "http://localhost:1234/v1",
+    "freellmapi": "https://freellmapi.xyz/v1",
+}
 
 def default_url(ptype: str) -> str:
     """Where a provider of `ptype` with no url of its own sends requests."""

@@ -93,7 +93,8 @@ class ComponentFactory:
             if spec.get("inactive"):
                 logger.warning(f"Provider '{name}' is inactive: {spec['inactive']}")
                 continue
-            if not model:
+            # freellmapi doesn't require a model - it uses any available
+            if ptype != "freellmapi" and not model:
                 logger.warning(f"Provider '{name}' has no model, skipping")
                 continue
 
@@ -105,7 +106,7 @@ class ComponentFactory:
                     "temperature",
                     getattr(Config, "LLM_TEMPERATURE", 0.7),
                 )
-            elif ptype in ("api", "lmstudio", "ollama-cloud"):
+            elif ptype in ("api", "lmstudio", "ollama-cloud", "freellmapi"):
                 kwargs["api_url"] = effective_url(spec)
                 kwargs["api_key"] = spec.get("api_key", "")
                 # OLLAMA_API_KEY is ollama.com's key: an entry pointed at

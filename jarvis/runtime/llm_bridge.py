@@ -15,6 +15,8 @@ def ask_llm_sync(
     app: Any, logger: Logger, context: str, tag: str = ""
 ) -> Dict[str, Any]:
     """Single LLM call with timing logs (synchronous)."""
+    if app.llm is None:
+        return {"output": "No LLM provider is configured. Add one with `jarvis providers add`."}
     logger.info(f"JARVIS [{tag}]: Calling LLM (mode={app.llm.mode})...")
     logger.debug(f"JARVIS [{tag}]: LLM context:\n{context}")
 

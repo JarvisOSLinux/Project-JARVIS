@@ -1007,14 +1007,17 @@ def _cmd_providers() -> None:
         flags = parse_flags(args)
         ptype = flags.get("type", "")
         model = flags.get("model", "")
-        if not ptype or not model:
+        if not ptype:
             print(
-                "Usage: jarvis providers add --type <llamacpp|api|lmstudio|ollama-cloud> --model <model>"
+                "Usage: jarvis providers add --type <llamacpp|api|lmstudio|ollama-cloud|freellmapi> [--model <model>]"
             )
             print(
                 "  Optional: --name <label> --url <url> --key <api_key> "
                 "--temperature <0.0-2.0> --vision"
             )
+            sys.exit(1)
+        if ptype != "freellmapi" and not model:
+            print("Error: model must be specified for this provider type")
             sys.exit(1)
         temp = None
         if flags.get("temperature"):

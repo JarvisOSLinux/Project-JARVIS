@@ -15,8 +15,8 @@ def create_provider(
     """Create an LLM provider instance.
 
     Args:
-        provider: Provider name (``"llamacpp"``, ``"api"``, ``"lmstudio"``, or ``"ollama-cloud"``).
-        model: Model name / identifier.
+        provider: Provider name (``"llamacpp"``, ``"api"``, ``"lmstudio"``, ``"ollama-cloud"``, or ``"freellmapi"``).
+        model: Model name / identifier (optional for freellmapi).
         **kwargs: Provider-specific options (base_url, api_key, etc.).
 
     Returns:
@@ -25,7 +25,7 @@ def create_provider(
     Raises:
         ValueError: If the provider name is unknown or required config is missing.
     """
-    if not model:
+    if provider != "freellmapi" and not model:
         raise ValueError("model must be specified")
 
     if provider == "llamacpp":
@@ -33,13 +33,13 @@ def create_provider(
 
         return LlamaCppProvider(model=model, **kwargs)
 
-    if provider in ("api", "lmstudio", "ollama-cloud"):
+    if provider in ("api", "lmstudio", "ollama-cloud", "freellmapi"):
         from .api import APIProvider
 
         return APIProvider(model=model, **kwargs)
 
     raise ValueError(
-        f"Unknown LLM provider: '{provider}'. Available: llamacpp, api, lmstudio, ollama-cloud"
+        f"Unknown LLM provider: '{provider}'. Available: llamacpp, api, lmstudio, ollama-cloud, freellmapi"
     )
 
 

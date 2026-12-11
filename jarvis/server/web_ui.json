@@ -1,11 +1,11 @@
 {
   "repo": "JarvisOSLinux/jarvis-app",
   "path": "src",
-  "commit": "ad706ede93a0f1ba4fe35ba603cbbc45da606351",
+  "commit": "c85ed0b2d992bb08b29b5503112410347431be50",
   "files": {
     "commands.js": "4d371012bfe471c56a12f25fb6d5d448f817bce878fbde2abe4751458f4ac021",
-    "index.html": "dd1980839e3951fc17211a9de30de0c87539ea9b5345a36a9a39a5150e5acc90",
-    "main.js": "ef2916f6192cd24d8e89694da7beac356cec01b2e4b3bd0a24ceef3d8d31ddfe",
+    "index.html": "67598c18d320fd82dc3dcdf5bcaeb66b7729cf77898ce0d5d8619989a82d4097",
+    "main.js": "1b9f9fe9b4e844c047212aa3f2f268e80d71a9474a9995e44f18d14ca4b1d805",
     "markdown.js": "eab8a47cbeddf8e54581ff8f1e2c6218089652bc0db343ae893498726d3f33e5",
     "styles.css": "bcd1a98e9740e972f6bf13620e5a20367dfbb7c72bc921b06b6d248bbb11bc06",
     "transport.js": "c3a5f097a93fd0272697a752c3f6f6a605c1027e257f8406472143b1eee352e2"

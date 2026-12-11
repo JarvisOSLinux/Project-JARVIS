@@ -248,6 +248,39 @@ async def install_server(logger: Logger, server_id: str) -> Dict[str, Any]:
     return {"installed": server_id, "output": raw.strip()}
 
 
+def is_git_or_url(ref: str) -> bool:
+    """Whether `ref` names a git repo or manifest URL rather than a registry id.
+
+    Accepts https:// and http:// manifest URLs, `git@host:path` SSH refs, and
+    anything ending in `.git`. A registry id is everything else.
+    """
+    ref = ref.strip()
+    return (
+        ref.startswith(("http://", "https://", "git@", "git://"))
+        or ref.endswith(".git")
+    )
+
+
+async def install_from_git(logger: Logger, ref: str) -> Dict[str, Any]:
+    """Install an MCP server from a git repo or manifest URL.
+
+    dmcp clones the repo (or fetches the URL), reads the manifest it ships —
+    or builds a minimal one when there is none — and installs it at user
+    scope with trustStatus "unknown": no registry ever reviewed it, so every
+    dispatch is gated at least at ELEVATED by the #223 tier floor.
+
+    Setup scripts ship inside the repo, so unlike the registry path the
+    setup runs as part of the install (`dmcp install` without --no-setup
+    would not run a repo-shipped script through the git path) — dmcp's
+    install_git_repo runs it itself.
+    """
+    logger.info(f"Dispatch: Installing MCP server from git/URL '{ref}'")
+    raw = await run_dmcp(logger, "install", ref, timeout=300)
+    if raw is None:
+        return {"error": f"Failed to install from '{ref}'"}
+    return {"installed": ref, "output": raw.strip()}
+
+
 async def update_server(logger: Logger, server_id: str) -> Dict[str, Any]:
     """Re-install a server whose registry manifest drifted (`dmcp update <id>`)."""
     logger.info(f"Dispatch: Updating MCP server '{server_id}'")

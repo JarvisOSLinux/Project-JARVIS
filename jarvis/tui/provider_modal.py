@@ -198,6 +198,7 @@ class ProviderModal(ModalScreen[ProviderModalResult]):
                         [
                             ("Local (llama.cpp)", "llamacpp"),
                             ("Ollama Cloud", "ollama-cloud"),
+                            ("FreeLLMAPI", "freellmapi"),
                             ("LM Studio", "lmstudio"),
                             ("API (cloud, or an Ollama server)", "api"),
                         ],

@@ -29,7 +29,10 @@ def sync_ask(app: Any, logger: Logger, prompt: str) -> Dict[str, Any]:
         )
 
     app.goals.add_goal(prompt)
-    app.llm.switch_mode("root")
+    if app.llm is None:
+        response = {"output": "No LLM provider is configured. Add one with `jarvis providers add`."}
+    else:
+        app.llm.switch_mode("root")
     context = app._build_root_context(new_input=prompt)
 
     response = ask_llm_sync(app, logger, context, tag="ask")
