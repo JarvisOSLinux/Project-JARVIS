@@ -166,11 +166,21 @@ def _extract_pids_from_result(result: Any) -> list[int]:
     """
     Pull task PIDs from a send_tasks / wait_task result.
 
-    Tries structured signal dicts first (future-proof); falls back to parsing
-    the signal-window text format that the dispatch binary currently returns:
+    dispatch since #47 sends them as structuredContent `{"pids": [...]}`, one
+    per task in the batch's order, and `_extract_content` hands that dict on
+    without the signal window's text; an older dispatch has only the window,
+    so its INIT lines are still read:
       "Signal window (last N):\n[time] PID N INIT server tool {...}\n..."
     """
-    # --- structured path ---
+    if isinstance(result, dict):
+        pids = result.get("pids")
+        if (
+            isinstance(pids, list)
+            and pids
+            and all(isinstance(p, int) and not isinstance(p, bool) for p in pids)
+        ):
+            return list(pids)
+
     signals: list[dict] = []
     if isinstance(result, list):
         signals = result
