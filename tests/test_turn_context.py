@@ -195,6 +195,17 @@ def test_the_prompt_never_says_to_dispatch_again_to_check(prompt):
 
 _STEAM = "com.github.jarvisoslinux.mcp.steam"
 _ROOT_SHELL = "com.github.yakupatahanov.jarvis-shell-system-mcp"
+_ROOT_SHELL_SUMMARY = (
+    "Run commands as root on the computer JARVIS runs on: applying system updates "
+    "and upgrades (pacman -Syu, apt upgrade, dnf upgrade), installing and removing "
+    "packages, starting, stopping and restarting systemd services, and other "
+    "administrator work. Each call asks for the administrator password unless one "
+    "given moments ago still covers it (polkit's short grace window, or sudo's own "
+    "timestamp rules when JARVIS's sudo popup is on). Only checking whether updates "
+    "exist needs no root (jarvis-shell-mcp), and AUR helpers run there too: makepkg "
+    "refuses root. Installed to /usr/share/mcp; interactive commands (a package "
+    "manager's [Y/n]) run as named PTY jobs answerable mid-run via send_input"
+)
 
 
 @pytest.mark.unit
@@ -242,12 +253,20 @@ class TestInstalledServers:
         assert "  c.keywords: mail, calendar" in block
 
     def test_a_long_summary_is_cut(self, dirs):
-        self._server(dirs[0], _STEAM, summary="word " * 100)
+        self._server(dirs[0], _STEAM, summary="word " * 200)
         (line,) = [
             l for l in root_context.installed_servers().splitlines() if _STEAM in l
         ]
         assert line.endswith("…")
         assert len(line) <= len(f"  {_STEAM}: ") + root_context.INSTALLED_SUMMARY_CHARS
+
+    def test_where_a_server_says_what_runs_elsewhere_is_kept(self, dirs):
+        """Test B (2026-12-12): asked to install an AUR package with pacman,
+        the model never mentioned yay; the root shell's summary says AUR
+        helpers run in the user shell, past the 160 characters then shown."""
+        self._server(dirs[1], _ROOT_SHELL, summary=_ROOT_SHELL_SUMMARY)
+        block = root_context.installed_servers()
+        assert "AUR helpers run there too: makepkg refuses root." in block
 
     def test_an_install_shows_on_the_next_turn(self, dirs):
         user, _ = dirs

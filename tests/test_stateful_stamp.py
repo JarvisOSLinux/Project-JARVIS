@@ -26,6 +26,9 @@ class _FakeConfirmation:
     async def request_confirmation(self, **kwargs):
         self.requested = kwargs
 
+    def list_pending(self):
+        return []
+
 
 class _FakeAdapter:
     is_connected = True
