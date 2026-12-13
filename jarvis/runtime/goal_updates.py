@@ -12,11 +12,13 @@ ENDED_CARD = "Not asked any more: its request had ended."
 
 _ID = r"[0-9a-f]{8}"
 _IN_BRACKETS = re.compile(
-    rf"\s*\((?P<label>(?:goal|request)\s*(?:id\s*)?:?\s*)?\[?(?P<id>{_ID})\]?\)",
+    rf"\s*\((?:(?P<label>(?:goal|request)\s*(?:id\s*)?:?\s*)|id\s*:?\s*)?"
+    rf"\[?(?P<id>{_ID})\]?\)",
     re.IGNORECASE,
 )
 _LABELLED = re.compile(
-    rf"\b(?P<label>goal|request)\s+(?:id\s+)?\[?(?P<id>{_ID})\]?", re.IGNORECASE
+    rf"\b(?P<label>goal|request)(?:\s+id)?(?:\s*:\s*|\s+)\[?(?P<id>{_ID})\]?",
+    re.IGNORECASE,
 )
 _BARE = re.compile(rf"\[?\b(?P<id>{_ID})\b\]?")
 
@@ -26,9 +28,11 @@ def without_ids(app: Any, text: str) -> str:
 
     The model reads each request by its id and wrote it back to the user:
     "System update (goal 451ba96b) completed", "Goal 451ba96b (system
-    update) is still active" (Yakup's Test A, 2026-12-06). An id after
-    "goal" or "request" goes whatever it is; any other only when it is a
-    request JARVIS has, since eight hex digits can be something else.
+    update) is still active" (Yakup's Test A, 2026-12-06), "The goal …
+    (ID: f860a9fc) remains pending" (Test B, 2026-12-12). An id after
+    "goal" or "request" goes whatever it is; any other, "ID:" before it or
+    not, only when it is a request JARVIS has, since eight hex digits can
+    be something else.
     """
     listed = getattr(getattr(app, "goals", None), "get_all_goals", None)
     known = {g.id for g in listed()} if callable(listed) else set()

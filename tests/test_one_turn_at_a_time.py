@@ -379,6 +379,13 @@ class TestRequestIds:
                 "Done with run the system update.",
             ),
             ("I closed request deadbeef.", "I closed the request."),
+            (
+                'The goal "Delete ~/jarvis-test.txt" (ID: 451ba96b) remains'
+                " pending.",
+                'The goal "Delete ~/jarvis-test.txt" remains pending.',
+            ),
+            ("Goal ID: 451ba96b remains open.", "The request remains open."),
+            ("Closed request: deadbeef.", "Closed the request."),
         ],
     )
     def test_the_ids_are_taken_out(self, app, said, shown):
@@ -390,6 +397,7 @@ class TestRequestIds:
             "Steam is pinned to 6c6d2501 now.",
             "pacman-Syu-7afd is waiting at [Y/n].",
             "All 202 packages (2205.04 MiB) were upgraded.",
+            "The build (ID: 6c6d2501) passed.",
         ],
     )
     def test_other_text_is_left_alone(self, app, said):
