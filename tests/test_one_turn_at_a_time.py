@@ -379,6 +379,13 @@ class TestRequestIds:
                 "Done with run the system update.",
             ),
             ("I closed request deadbeef.", "I closed the request."),
+            (
+                'The goal "Delete ~/jarvis-test.txt" (ID: 451ba96b) remains'
+                " pending.",
+                'The goal "Delete ~/jarvis-test.txt" remains pending.',
+            ),
+            ("Goal ID: 451ba96b remains open.", "The request remains open."),
+            ("Closed request: deadbeef.", "Closed the request."),
         ],
     )
     def test_the_ids_are_taken_out(self, app, said, shown):
@@ -390,6 +397,7 @@ class TestRequestIds:
             "Steam is pinned to 6c6d2501 now.",
             "pacman-Syu-7afd is waiting at [Y/n].",
             "All 202 packages (2205.04 MiB) were upgraded.",
+            "The build (ID: 6c6d2501) passed.",
         ],
     )
     def test_other_text_is_left_alone(self, app, said):
@@ -546,9 +554,20 @@ class TestATurnKeptToItsRequest:
         async def note(*args, **kwargs):
             kept.append(turns.only_for())
 
-        monkeypatch.setattr(root_handlers, "_resume_after_confirmation", note)
+        def context(*args, **kwargs):
+            kept.append(turns.only_for())
+            return "ROOT"
+
+        monkeypatch.setattr(root_handlers, "build_root_context", context)
         monkeypatch.setattr(root_actions, "_resume_after_setup", note)
-        app.confirmation.resolve = lambda data: SimpleNamespace(session_id=update.id)
+        app.confirmation.resolve = lambda data: SimpleNamespace(
+            session_id=update.id,
+            request_id="c1",
+            approved_tasks=[],
+            denied_tools=["shell.send_input"],
+            confirm_details=[],
+            unanswered_after=None,
+        )
         app.setups = SimpleNamespace(pop=lambda ref: SimpleNamespace(goal_id=update.id))
         asyncio.run(root_handlers.on_confirmation_response(app, _LOG, {"id": "c1"}))
         asyncio.run(root_actions.on_setup_result(app, _LOG, {"id": "s1"}))
@@ -799,3 +818,76 @@ class TestAReminderUnderItsCard:
         app, update, outlook, model = test_a
         self._run(app, outlook.id, _remind(1))
         assert len(model.contexts) == 1
+
+
+@pytest.mark.unit
+class TestAnApprovalGoesOutAtOnce:
+    """Test C (2026-12-12): the user approved the 10:00 event's card at
+    11:15:15 while the turns of two other requests in the chat ran; it went
+    out at 11:16:51, and its card stayed open on other screens until then."""
+
+    @staticmethod
+    async def _card(app, goal_id, approved=True):
+        task = {"server": "m365", "tool": "create-calendar-event", "params": {}}
+        await app.confirmation.request_confirmation(
+            request_id="c1",
+            tasks=[task],
+            tools_needing_confirmation=[
+                {"tool_name": "m365.create-calendar-event", "task": task, "params": {}}
+            ],
+            approved_tasks=[],
+            denied_tools=[],
+            notification_silent=True,
+            timeout=0,
+            session_id=goal_id,
+        )
+        return {"id": "c1", "approved": approved}
+
+    def _while_another_turn_runs(self, app, goal, approved):
+        sent = []
+
+        async def send_tasks(tasks, session_id=None):
+            sent.append((session_id, [t["tool"] for t in tasks]))
+            return {"pids": [9]}
+
+        app.dispatch.send_tasks = send_tasks
+        before = []
+
+        async def run():
+            release, holding = asyncio.Event(), asyncio.Event()
+
+            async def other():
+                async with turns.turn(app, "other"):
+                    holding.set()
+                    await release.wait()
+
+            running = asyncio.create_task(other())
+            await holding.wait()
+            decision = await self._card(app, goal.id, approved)
+            answer = asyncio.create_task(
+                root_handlers.on_confirmation_response(app, _LOG, decision)
+            )
+            await asyncio.sleep(0.05)
+            before.extend(sent)
+            release.set()
+            await asyncio.gather(running, answer)
+
+        asyncio.run(run())
+        return before, sent
+
+    def test_while_another_requests_turn_runs(self, test_a, monkeypatch):
+        app, update, outlook, model = test_a
+        monkeypatch.setattr(
+            dispatch_flow, "refuse_approved", AsyncMock(return_value="")
+        )
+        before, _ = self._while_another_turn_runs(app, outlook, approved=True)
+        assert before == [(outlook.id, ["create-calendar-event"])]
+        assert app.goals.get_goal(outlook.id).task_pids[-1] == 9
+        assert model.contexts == [], "nothing for the model to say"
+
+    def test_a_refusal_still_waits_for_its_turn(self, test_a):
+        app, update, outlook, model = test_a
+        before, sent = self._while_another_turn_runs(app, outlook, approved=False)
+        assert before == sent == []
+        (context,) = model.contexts
+        assert "USER_DENIAL" in context

@@ -268,8 +268,10 @@ def _today(moment: datetime, local: bool) -> tuple[datetime, datetime]:
 
 
 INSTALLED_SHOWN = 40
-INSTALLED_SUMMARY_CHARS = 160
-_installed: Dict[str, Any] = {"key": None, "block": ""}
+# The shell servers' summaries are ~650 characters, and which one runs AUR
+# helpers is said near the end (Test B, 2026-12-12); most are under 300.
+INSTALLED_SUMMARY_CHARS = 700
+_installed: Dict[str, Any] = {"key": None, "block": "", "manifests": {}}
 
 
 @functools.lru_cache(maxsize=1)
@@ -289,13 +291,10 @@ def _summary(manifest: Dict[str, Any]) -> str:
     return text
 
 
-def installed_servers() -> str:
-    """INSTALLED_SERVERS: what is installed here, on every ROOT turn (#351).
+def installed_manifests() -> Dict[str, Dict[str, Any]]:
+    """Each installed server's manifest by id, user scope first.
 
-    Asked what was on sale from the user's Steam wishlist, the model searched
-    for "web search" and answered from SteamDB's sales with no word of the
-    wishlist, while the Steam server, installed, has a wishlist tool (Test A,
-    2026-12-07, third run). Nothing in its context said what was installed.
+    Read again when an install directory's modification time changes.
     """
     dirs = _installed_dirs()
     key = []
@@ -305,8 +304,8 @@ def installed_servers() -> str:
         except OSError:
             key.append((str(d), None))
     if key == _installed["key"]:
-        return _installed["block"]
-    servers: Dict[str, str] = {}
+        return _installed["manifests"]
+    manifests: Dict[str, Dict[str, Any]] = {}
     for d in dirs:
         try:
             entries = sorted(p for p in d.iterdir() if p.is_dir())
@@ -319,22 +318,35 @@ def installed_servers() -> str:
             except (OSError, ValueError):
                 continue
             if isinstance(manifest, dict):
-                servers.setdefault(
-                    str(manifest.get("id") or entry.name), _summary(manifest)
-                )
-    block = ""
-    if servers:
-        ids = sorted(servers)
-        lines = [
-            "INSTALLED_SERVERS (on this computer already; when one fits, read its "
-            "tools with get_server_docs before searching for or installing another):"
-        ]
-        lines += [f"  {sid}: {servers[sid]}" for sid in ids[:INSTALLED_SHOWN]]
-        if len(ids) > INSTALLED_SHOWN:
-            lines.append(f"  … and {len(ids) - INSTALLED_SHOWN} more")
-        block = "\n".join(lines)
-    _installed.update(key=key, block=block)
-    return block
+                manifests.setdefault(str(manifest.get("id") or entry.name), manifest)
+    _installed.update(key=key, manifests=manifests, block=_installed_block(manifests))
+    return manifests
+
+
+def _installed_block(manifests: Dict[str, Dict[str, Any]]) -> str:
+    if not manifests:
+        return ""
+    ids = sorted(manifests)
+    lines = [
+        "INSTALLED_SERVERS (on this computer already; when one fits, read its "
+        "tools with get_server_docs before searching for or installing another):"
+    ]
+    lines += [f"  {sid}: {_summary(manifests[sid])}" for sid in ids[:INSTALLED_SHOWN]]
+    if len(ids) > INSTALLED_SHOWN:
+        lines.append(f"  … and {len(ids) - INSTALLED_SHOWN} more")
+    return "\n".join(lines)
+
+
+def installed_servers() -> str:
+    """INSTALLED_SERVERS: what is installed here, on every ROOT turn (#351).
+
+    Asked what was on sale from the user's Steam wishlist, the model searched
+    for "web search" and answered from SteamDB's sales with no word of the
+    wishlist, while the Steam server, installed, has a wishlist tool (Test A,
+    2026-12-07, third run). Nothing in its context said what was installed.
+    """
+    installed_manifests()
+    return _installed["block"]
 
 
 def this_turn_line(app: Any) -> str:

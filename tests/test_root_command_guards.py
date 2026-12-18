@@ -219,3 +219,88 @@ def test_a_reminder_names_the_job_it_belongs_to():
     assert note.count("JOB:") == 1
     assert '"pacman-Syu-ab12"' in note and ROOT in note and "send_input" in note
     assert dispatch_flow.job_note(app, [{"type": "REMIND", "pid": 9}]) == ""
+
+
+@pytest.mark.unit
+class TestTheUsersOwnFilesAsRoot:
+    """Test B (2026-12-12): "Delete ~/jarvis-test.txt" went to the root shell,
+    which the chat had used for pacman. As root `~` is /root, so the first rm
+    failed; the second deleted the file as root. Both asked for the password."""
+
+    @pytest.fixture
+    def app(self, monkeypatch):
+        for cache in (
+            "_THREAT_DECL_BY_SERVER",
+            "_STATEFUL_BY_SERVER",
+            "_ROOT_BY_SERVER",
+        ):
+            monkeypatch.setattr(dispatch_flow, cache, {})
+        monkeypatch.setattr(cm.Config, "CONFIRMATION_MODE", "allow_all")
+        monkeypatch.setattr(dispatch_flow, "emit_activity", lambda *a, **k: None)
+        monkeypatch.setenv("HOME", "/home/alice")
+        monkeypatch.setattr(
+            dispatch_flow,
+            "installed_manifests",
+            lambda: {ROOT: _manifest("system"), USER: _manifest("user")},
+        )
+        return _App()
+
+    @staticmethod
+    def _send(app, *tasks, goal="g1"):
+        return asyncio.run(
+            dispatch_flow.dispatch_send(
+                app, _LOG, [dict(t) for t in tasks], session_id=goal
+            )
+        )
+
+    @pytest.mark.parametrize(
+        "path", ["~/jarvis-test.txt", "/home/alice/jarvis-test.txt", "$HOME/x"]
+    )
+    def test_a_delete_in_the_home_is_sent_back(self, app, path):
+        result = self._send(app, _cmd(ROOT, "rm", path))
+        assert app.dispatch.sent is None, "nothing was sent"
+        error = result["error"]
+        assert f"execute_command ({ROOT}): rm {path}" in error
+        assert "runs every call as root" in error
+        assert f"({USER} has the same tool)" in error
+
+    def test_sent_again_it_goes_on(self, app):
+        """A file root owns in the home may need root."""
+        task = _cmd(ROOT, "chown", "alice", "/home/alice/.config/jarvis/providers.json")
+        assert "error" in self._send(app, task)
+        assert "error" not in self._send(app, task)
+        assert app.dispatch.sent
+
+    def test_once_per_request(self, app):
+        task = _cmd(ROOT, "rm", "~/x")
+        assert "error" in self._send(app, task, goal="g1")
+        assert "error" in self._send(app, task, goal="g2")
+
+    @pytest.mark.parametrize(
+        "command, args",
+        [
+            ("pacman", ["-Syu", "--noconfirm"]),
+            ("cp", ["~/hosts", "/etc/hosts"]),
+            ("cat", ["~root/.bashrc"]),
+            ("curl", ["-o", "/tmp/f", "https://example.com/a/b"]),
+        ],
+    )
+    def test_a_root_call_that_reaches_outside_the_home_goes_on(
+        self, app, command, args
+    ):
+        assert "error" not in self._send(app, _cmd(ROOT, command, *args))
+        assert app.dispatch.sent
+
+    def test_the_user_server_is_left_alone(self, app):
+        assert "error" not in self._send(app, _cmd(USER, "rm", "~/jarvis-test.txt"))
+
+    def test_what_is_not_a_file_does_not_count(self, app):
+        job = {
+            "server": ROOT,
+            "tool": "run_job",
+            "params": {
+                "job": "clean",
+                "command": "rm ~/a.log 2>/dev/null; curl -o ~/b https://x.org/c",
+            },
+        }
+        assert "error" in self._send(app, job)

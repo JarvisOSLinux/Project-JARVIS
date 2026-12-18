@@ -16,6 +16,7 @@ notification stayed on screen.
 import asyncio
 import logging
 import signal
+import time
 
 import pytest
 
@@ -309,6 +310,167 @@ class TestDoneBefore:
         app = self._app([(done, "ok")])
         other = _shell("run_job", command="yay -S fastfetch", job="add")
         assert self._send(app, other).get("awaiting_confirmation") is True
+
+
+# --- what a card says about the calls around it (Tests B and C, 2026-12-12) ---
+
+_M365 = "com.github.jarvisoslinux.mcp.microsoft-365"
+
+
+class _Calendar(_Adapter):
+    async def list_server_tools(self, server_id):
+        if server_id != _M365:
+            return await super().list_server_tools(server_id)
+        return {"tools": [{"name": "create-calendar-event", "inputSchema": {}}]}
+
+    async def get_server_manifest(self, server_id):
+        if server_id != _M365:
+            return await super().get_server_manifest(server_id)
+        return {
+            "id": _M365,
+            "trustStatus": "community",
+            "tools": [{"name": "create-calendar-event", "threat_level": "elevated"}],
+        }
+
+
+@pytest.mark.unit
+class TestWhatTheCardSays:
+    """Test B: `pacman -S --noconfirm htop-git` failed (an AUR package), and the
+    card that followed read only `pacman -S --noconfirm htop`, another package;
+    the user approved it. Test C: "move that to 11" came while the card
+    creating the 10:00 event still waited; the second card read only
+    create-calendar-event, and the calendar got two events."""
+
+    _FAILED = "Error: dmcp invocation failed:\nerror: target not found: htop-git\n(exit code 1)"
+
+    @pytest.fixture
+    def app(self, tmp_path, send):
+        from jarvis.sessions.block_log import BlockLog
+
+        app = type("App", (), {})()
+        app.dispatch, app.confirmation = _Calendar(), _Confirmation()
+        app.goals = GoalManager(archive_dir=str(tmp_path))
+        app.sessions = type("S", (), {"current_id": "s1", "blocks": BlockLog()})()
+        return app
+
+    @staticmethod
+    def _ran(app, goal, pid, task, status, output="", at=None):
+        app.goals.link_tasks(goal.id, [pid])
+        at = time.time() if at is None else at
+        app.sessions.blocks.append(
+            goal.chat_session,
+            {
+                "id": f"tool:{pid}",
+                "kind": "tool",
+                "title": action_events.tool_title(task),
+                "detail": action_events.tool_detail(task["params"]),
+                "servers": [task["server"]],
+                "status": status,
+                "output": output,
+                "started_at": at,
+                "at": at,
+            },
+        )
+
+    @staticmethod
+    def _card(app, goal, task):
+        result = asyncio.run(
+            dispatch_flow.dispatch_send(app, _LOG, [dict(task)], session_id=goal.id)
+        )
+        assert result.get("awaiting_confirmation") is True, result
+        (detail,) = app.confirmation.details
+        return cm.confirmation_line(detail)
+
+    def _htop(self, app):
+        goal = app.goals.add_goal("Install htop-git with pacman", chat_session="s1")
+        failed = _shell(
+            "execute_command", command="pacman", args=["-S", "--noconfirm", "htop-git"]
+        )
+        self._ran(app, goal, 1, failed, "failed", self._FAILED)
+        return goal, failed
+
+    def test_a_call_after_a_failed_one_says_what_failed(self, app):
+        goal, _ = self._htop(app)
+        search = _shell("execute_command", command="pacman", args=["-Ss", "htop"])
+        self._ran(app, goal, 2, search, "ok", "extra/htop 3.5.3-1")
+        line = self._card(
+            app,
+            goal,
+            _shell(
+                "execute_command", command="pacman", args=["-S", "--noconfirm", "htop"]
+            ),
+        )
+        assert line.endswith(
+            "pacman -S --noconfirm htop  ⚠ after pacman -S --noconfirm htop-git "
+            "failed: error: target not found: htop-git"
+        )
+
+    def test_the_same_call_again_says_when_it_failed(self, app):
+        goal, failed = self._htop(app)
+        line = self._card(app, goal, failed)
+        assert "⚠ this call failed at " in line
+        assert line.endswith(": error: target not found: htop-git")
+
+    def test_another_requests_failure_is_not_on_it(self, app):
+        other = app.goals.add_goal("Install fastfetch", chat_session="s1")
+        self._htop(app)
+        line = self._card(
+            app, other, _shell("execute_command", command="pacman", args=["-S", "x"])
+        )
+        assert "⚠" not in line
+
+    def test_a_failure_from_before_the_request_is_not_on_it(self, app):
+        """dispatch numbers its tasks from 1 again after a restart."""
+        goal = app.goals.add_goal("Install htop", chat_session="s1")
+        failed = _shell("execute_command", command="pacman", args=["-S", "htop-git"])
+        self._ran(app, goal, 1, failed, "failed", self._FAILED, at=goal.created_at - 60)
+        assert "⚠" not in self._card(app, goal, failed)
+
+    @staticmethod
+    def _event(hour):
+        return {
+            "server": _M365,
+            "tool": "create-calendar-event",
+            "params": {"subject": "Read the release", "start": f"2026-12-13T{hour}:00"},
+        }
+
+    def _first_card_waits(self, app, chat="s1"):
+        first = app.goals.add_goal(
+            "put an event on my calendar at 10", chat_session=chat
+        )
+        self._card(app, first, self._event(10))
+        (detail,) = app.confirmation.details
+        app.confirmation.list_pending = lambda: [
+            {
+                "id": "c1",
+                "tool_names": [detail["tool_name"]],
+                "tool_lines": [cm.confirmation_line(detail)],
+                "chat_session": chat,
+            }
+        ]
+
+    def test_a_card_for_the_same_tool_waiting_in_the_chat_is_named(self, app):
+        self._first_card_waits(app)
+        move = app.goals.add_goal("Actually, move that to 11.", chat_session="s1")
+        line = self._card(app, move, self._event(11))
+        assert line.endswith(
+            "start=2026-12-13T11:00  ⚠ another card for create-calendar-event "
+            "(microsoft-365) still waits: subject=Read the release, "
+            "start=2026-12-13T10:00"
+        )
+
+    def test_a_card_in_another_chat_is_not_named(self, app):
+        self._first_card_waits(app, chat="s2")
+        move = app.goals.add_goal("move that to 11", chat_session="s1")
+        assert "⚠" not in self._card(app, move, self._event(11))
+
+    def test_a_card_for_another_tool_is_not_named(self, app):
+        self._first_card_waits(app)
+        other = app.goals.add_goal("remove pfetch", chat_session="s1")
+        line = self._card(
+            app, other, _shell("execute_command", command="yay", args=["-R", "pfetch"])
+        )
+        assert "⚠" not in line
 
 
 # --- one waiting card per request ---------------------------------------------
