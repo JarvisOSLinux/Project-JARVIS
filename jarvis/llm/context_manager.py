@@ -29,10 +29,12 @@ Architecture:
     └─────────────────────────────────────────────┘
 """
 
-from typing import Any, Dict, List, Optional
+import threading
+from typing import Any, Callable, Dict, List, Optional
 
 from ..core.logger import get_logger
 from ..core.system_info import SystemInfo
+from .provider_pool import unrecorded
 
 logger = get_logger(__name__)
 
@@ -42,6 +44,18 @@ logger = get_logger(__name__)
 # answered 429. Until a batch is full they show briefly after the summary.
 SUMMARY_BATCH_MESSAGES = 8
 _UNSUMMARIZED_CHARS = 200
+
+
+def _in_background(job: Callable[[], None]) -> Optional[threading.Thread]:
+    """Run a summary beside the call whose trim evicted its messages.
+
+    Inline, it went out before that call, which waited for it: 39 s of a
+    42.7 s step in Yakup's Test B (2026-12-12).
+    """
+    worker = threading.Thread(target=job, name="jarvis-summary", daemon=True)
+    worker.start()
+    return worker
+
 
 # Default rolling summary prompt — asks the LLM to compress evicted messages
 _SUMMARIZE_PROMPT = """\
@@ -97,9 +111,16 @@ class ContextManager:
         self._system_prompt = system_prompt
         self._hot_window = hot_window
 
-        # Tier 2: Rolling summary of evicted conversations
+        # Tier 2: Rolling summary of evicted conversations. A summary runs on
+        # its own thread, one at a time; what it summarizes is shown as not yet
+        # summarized until it lands, and a reset meanwhile throws it away.
         self._rolling_summary: str = ""
         self._unsummarized: List[Dict[str, str]] = []
+        self._summarizing: List[Dict[str, str]] = []
+        self._lock = threading.Lock()
+        self._busy = False
+        self._generation = 0
+        self._worker: Optional[threading.Thread] = None
 
         # Full exchange history (before trimming) for summarization
         self._all_exchanges: List[Dict[str, str]] = []
@@ -160,14 +181,16 @@ class ContextManager:
 
     def _warm_text(self) -> str:
         """The rolling summary, then each message not yet summarized, briefly."""
+        with self._lock:
+            summary = self._rolling_summary
+            waiting = self._summarizing + self._unsummarized
         lines = [
-            f"{msg['role']}: {msg['content'][:_UNSUMMARIZED_CHARS]}"
-            for msg in self._unsummarized
+            f"{msg['role']}: {msg['content'][:_UNSUMMARIZED_CHARS]}" for msg in waiting
         ]
         if not lines:
-            return self._rolling_summary
+            return summary
         later = "Since then (not yet summarized):\n" + "\n".join(lines)
-        return f"{self._rolling_summary}\n{later}" if self._rolling_summary else later
+        return f"{summary}\n{later}" if summary else later
 
     def compress_evicted(
         self,
@@ -178,56 +201,75 @@ class ContextManager:
 
         Called when messages fall out of the hot window. Instead of
         dropping them, the LLM summarizes them into the rolling summary,
-        once SUMMARY_BATCH_MESSAGES have gathered.
+        once SUMMARY_BATCH_MESSAGES have gathered, on a thread of its own:
+        this returns at once.
 
         Args:
             evicted_exchanges: Messages that were trimmed from Tier 1.
         """
-        self._unsummarized.extend(evicted_exchanges or [])
-        if len(self._unsummarized) < SUMMARY_BATCH_MESSAGES:
-            return
-        evicted_exchanges, self._unsummarized = self._unsummarized, []
+        with self._lock:
+            self._unsummarized.extend(evicted_exchanges or [])
+            if self._busy or len(self._unsummarized) < SUMMARY_BATCH_MESSAGES:
+                return
+            self._busy = True
+        self._worker = _in_background(self._summarize_batches)
 
-        # Format evicted exchanges for summarization
+    def _summarize_batches(self) -> None:
+        """Summarize full batches until fewer than one wait."""
+        while True:
+            with self._lock:
+                if len(self._unsummarized) < SUMMARY_BATCH_MESSAGES:
+                    self._busy = False
+                    return
+                batch, self._unsummarized = self._unsummarized, []
+                self._summarizing = batch
+                previous = self._rolling_summary
+                generation = self._generation
+            summary = self._summary_of(batch, previous)
+            with self._lock:
+                if generation != self._generation:
+                    continue
+                self._summarizing = []
+                if summary:
+                    self._rolling_summary = summary
+                    logger.info(
+                        f"ContextManager: Compressed {len(batch)} messages "
+                        f"into summary ({len(summary)} chars)"
+                    )
+                else:
+                    # Kept rather than lost: these have already left the window.
+                    self._concatenate(batch)
+
+    def _summary_of(self, batch: List[Dict[str, str]], previous: str) -> str:
+        """The model's summary of `batch` after `previous`, or "" on no text."""
         exchange_text = "\n".join(
-            f"{msg['role'].upper()}: {msg['content'][:500]}"
-            for msg in evicted_exchanges
+            f"{msg['role'].upper()}: {msg['content'][:500]}" for msg in batch
         )
-
         prompt = _SUMMARIZE_PROMPT.format(
             exchanges=exchange_text,
-            previous_summary=self._rolling_summary
-            or "(none — this is the first summary)",
+            previous_summary=previous or "(none — this is the first summary)",
         )
-
         try:
-            summary = self._provider.chat(
-                [
-                    {
-                        "role": "system",
-                        "content": "You are a concise summarizer. Output only the summary.",
-                    },
-                    {"role": "user", "content": prompt},
-                ]
-            )
+            with unrecorded():
+                summary = self._provider.chat(
+                    [
+                        {
+                            "role": "system",
+                            "content": "You are a concise summarizer. Output only the summary.",
+                        },
+                        {"role": "user", "content": prompt},
+                    ]
+                )
         except Exception as e:
             logger.warning(f"ContextManager: Summarization failed (non-fatal): {e}")
-            self._concatenate(evicted_exchanges)
-            return
-
+            return ""
         # A provider can answer with no text at all (content null): on
         # 2026-12-05 that raised on .strip() 87 times.
         summary = (summary or "").strip().strip('"').strip("'")
         if len(summary) > 10:
-            self._rolling_summary = summary
-            logger.info(
-                f"ContextManager: Compressed {len(evicted_exchanges)} messages "
-                f"into summary ({len(summary)} chars)"
-            )
-        else:
-            # Kept rather than lost: these exchanges have already left the window.
-            logger.warning("ContextManager: Summarization returned empty result")
-            self._concatenate(evicted_exchanges)
+            return summary
+        logger.warning("ContextManager: Summarization returned empty result")
+        return ""
 
     def _concatenate(self, evicted_exchanges: List[Dict[str, str]]) -> None:
         """The summary without the model: the old one plus each message's start."""
@@ -241,8 +283,11 @@ class ContextManager:
 
     def reset(self) -> None:
         """Reset all tiers — full clean slate."""
-        self._rolling_summary = ""
-        self._unsummarized.clear()
+        with self._lock:
+            self._generation += 1
+            self._rolling_summary = ""
+            self._unsummarized = []
+            self._summarizing = []
         self._all_exchanges.clear()
         logger.debug("ContextManager: Full reset")
 

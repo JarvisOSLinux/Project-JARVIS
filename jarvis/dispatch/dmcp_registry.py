@@ -56,6 +56,57 @@ async def _dmcp(
         askpass.forget(expected)
 
 
+# A setup runs again inside an update, after a fresh clone.
+SETUP_SECONDS = 120
+UPDATE_SECONDS = SETUP_SECONDS + 60
+
+# How much of a dmcp command's output is kept: its end, where an error is. A
+# native build's warnings filled 3,900 lines of the log, and the model and the
+# user were told only "Failed to update server" (Test B, 2026-12-12).
+OUTPUT_TAIL_CHARS = 2000
+
+
+def output_tail(text: str) -> str:
+    """The end of a dmcp command's output, from a line's start, at most
+    OUTPUT_TAIL_CHARS."""
+    text = text.strip()
+    if len(text) <= OUTPUT_TAIL_CHARS:
+        return text
+    tail = text[-OUTPUT_TAIL_CHARS:]
+    newline = tail.find("\n")
+    if 0 <= newline < len(tail) - 1:
+        tail = tail[newline + 1 :]
+    return "…\n" + tail
+
+
+async def _dmcp_result(
+    logger: Logger,
+    *args: str,
+    stdin: Optional[str] = None,
+    timeout: int = 30,
+) -> tuple[Optional[str], str]:
+    """(stdout, "") when the dmcp command succeeded, else (None, why)."""
+    try:
+        proc, stdout, stderr = await _dmcp(
+            *args,
+            stdin=stdin.encode() if stdin is not None else None,
+            timeout=timeout,
+        )
+    except FileNotFoundError:
+        logger.warning("Dispatch: dmcp binary not found")
+        return None, "dmcp binary not found"
+    except asyncio.TimeoutError:
+        logger.warning(f"Dispatch: dmcp {args[0]} timed out")
+        return None, f"dmcp {args[0]} did not finish within {_dmcp_timeout(timeout)} s"
+
+    if proc.returncode != 0:
+        why = output_tail(stderr.decode().strip() or stdout.decode())
+        logger.warning(f"Dispatch: dmcp {' '.join(args)} failed: {why}")
+        return None, why
+
+    return stdout.decode(), ""
+
+
 async def run_dmcp(
     logger: Logger, *args: str, stdin: Optional[str] = None
 ) -> Optional[str]:
@@ -65,24 +116,8 @@ async def run_dmcp(
     secret (`config set KEY --stdin`): an argument is readable by any local
     user from the process list, and a failure below logs the arguments.
     """
-    try:
-        proc, stdout, stderr = await _dmcp(
-            *args, stdin=stdin.encode() if stdin is not None else None
-        )
-    except FileNotFoundError:
-        logger.warning("Dispatch: dmcp binary not found")
-        return None
-    except asyncio.TimeoutError:
-        logger.warning(f"Dispatch: dmcp {args[0]} timed out")
-        return None
-
-    if proc.returncode != 0:
-        logger.warning(
-            f"Dispatch: dmcp {' '.join(args)} failed: {stderr.decode().strip()}"
-        )
-        return None
-
-    return stdout.decode()
+    out, _ = await _dmcp_result(logger, *args, stdin=stdin)
+    return out
 
 
 async def _local_installed_servers(logger: Logger) -> List[Dict[str, Any]]:
@@ -242,19 +277,24 @@ async def search_servers(
 async def install_server(logger: Logger, server_id: str) -> Dict[str, Any]:
     """Install an MCP server without running its setup script (`dmcp install --no-setup`)."""
     logger.info(f"Dispatch: Installing MCP server '{server_id}' (no setup)")
-    raw = await run_dmcp(logger, "install", "--no-setup", server_id)
+    raw, why = await _dmcp_result(logger, "install", "--no-setup", server_id)
     if raw is None:
-        return {"error": f"Failed to install server '{server_id}'"}
+        return {"error": why or f"Failed to install server '{server_id}'"}
     return {"installed": server_id, "output": raw.strip()}
 
 
 async def update_server(logger: Logger, server_id: str) -> Dict[str, Any]:
-    """Re-install a server whose registry manifest drifted (`dmcp update <id>`)."""
+    """Re-install a server whose registry manifest drifted (`dmcp update <id>`).
+
+    It clones the server again and runs its setup, so it gets the setup's
+    time and more: with the 30 s every other dmcp command gets, an update
+    with a build in its setup was killed halfway through.
+    """
     logger.info(f"Dispatch: Updating MCP server '{server_id}'")
-    raw = await run_dmcp(logger, "update", server_id)
+    raw, why = await _dmcp_result(logger, "update", server_id, timeout=UPDATE_SECONDS)
     if raw is None:
-        return {"error": f"Failed to update server '{server_id}'"}
-    return {"updated": server_id, "output": raw.strip()}
+        return {"error": why or f"Failed to update server '{server_id}'"}
+    return {"updated": server_id, "output": output_tail(raw)}
 
 
 async def check_updates(
@@ -539,13 +579,13 @@ async def run_server_setup(logger: Logger, server_id: str) -> Dict[str, Any]:
     """Run the setup script for an installed server via `dmcp setup <id>`."""
     logger.info(f"Dispatch: Running setup for '{server_id}'")
     try:
-        proc, stdout, stderr = await _dmcp("setup", server_id, timeout=120)
+        proc, stdout, stderr = await _dmcp("setup", server_id, timeout=SETUP_SECONDS)
     except FileNotFoundError:
         return {"error": "dmcp binary not found"}
     except asyncio.TimeoutError:
         return {"error": f"dmcp setup '{server_id}' timed out"}
 
-    stderr_text = stderr.decode().strip()
+    stderr_text = output_tail(stderr.decode())
     stdout_text = stdout.decode().strip()
 
     if proc.returncode != 0:

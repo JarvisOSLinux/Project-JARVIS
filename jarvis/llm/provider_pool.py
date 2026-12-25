@@ -21,6 +21,7 @@ to another one.
 from __future__ import annotations
 
 import threading
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any, Callable, Dict, Iterator, List, Optional
@@ -34,6 +35,23 @@ COOLDOWN_RATE_LIMIT = 60
 COOLDOWN_QUOTA = 3600
 COOLDOWN_SERVER_ERROR = 30
 COOLDOWN_NETWORK = 30
+
+
+_this_thread = threading.local()
+
+
+@contextmanager
+def unrecorded() -> Iterator[None]:
+    """Calls made inside leave the pool's model and token counts as they were.
+
+    The rolling summary runs on a thread of its own beside the call whose
+    counts /context and /status read.
+    """
+    _this_thread.unrecorded = True
+    try:
+        yield
+    finally:
+        _this_thread.unrecorded = False
 
 
 class NoVisionProviderError(RuntimeError):
@@ -113,9 +131,10 @@ class ProviderPool(BaseLLMProvider):
                 continue
             try:
                 result = entry.provider.chat(messages)
-                self.model = entry.provider.model
-                self.last_prompt_tokens = entry.provider.last_prompt_tokens
-                self.last_completion_tokens = entry.provider.last_completion_tokens
+                if not getattr(_this_thread, "unrecorded", False):
+                    self.model = entry.provider.model
+                    self.last_prompt_tokens = entry.provider.last_prompt_tokens
+                    self.last_completion_tokens = entry.provider.last_completion_tokens
                 if entry.failure_count > 0:
                     logger.info(f"Provider '{entry.name}' recovered")
                     entry.failure_count = 0

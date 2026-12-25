@@ -12,6 +12,7 @@ monkeypatched, so the suite stays offline and dmcp-free.
 
 import asyncio
 import logging
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -77,20 +78,31 @@ def _capture_llm(monkeypatch, captured):
 # ----------------------------------------------------------------------
 
 
+def _fake_dmcp(returncode, stdout=b"", stderr=b"", calls=None):
+    """_dmcp replacement: one finished process with the given output."""
+
+    async def _run(*args, stdin=None, timeout=30):
+        if calls is not None:
+            calls.append((args, timeout))
+        return SimpleNamespace(returncode=returncode), stdout, stderr
+
+    return _run
+
+
 class TestUpdateWrappers:
     def test_update_server_reports_success_like_install(self, monkeypatch):
         calls = []
         monkeypatch.setattr(
-            dmcp_registry, "run_dmcp", _fake_run_dmcp({"update": "updated 1\n"}, calls)
+            dmcp_registry, "_dmcp", _fake_dmcp(0, b"updated 1\n", calls=calls)
         )
 
         result = asyncio.run(dmcp_registry.update_server(_LOG, "com.example.mcp"))
 
         assert result == {"updated": "com.example.mcp", "output": "updated 1"}
-        assert calls == [("update", "com.example.mcp")]
+        assert [args for args, _ in calls] == [("update", "com.example.mcp")]
 
     def test_update_server_failure_is_an_error_dict(self, monkeypatch):
-        monkeypatch.setattr(dmcp_registry, "run_dmcp", _fake_run_dmcp({}, []))
+        monkeypatch.setattr(dmcp_registry, "_dmcp", _fake_dmcp(1))
 
         result = asyncio.run(dmcp_registry.update_server(_LOG, "com.example.mcp"))
 
@@ -168,7 +180,7 @@ class TestUpdateServerAction:
             _handle_update_server(app, _LOG, {"server_id": "com.example.mcp"}, 0, 5)
         )
 
-        assert "UPDATE_RESULT: com.example.mcp updated" in captured["context"]
+        assert "UPDATE_RESULT: dmcp updated com.example.mcp" in captured["context"]
         assert "get_server_docs" in captured["context"]
         app._act_on_root_response.assert_awaited_once()
 
@@ -186,7 +198,8 @@ class TestUpdateServerAction:
             _handle_update_server(app, _LOG, {"server_id": "com.example.mcp"}, 0, 5)
         )
 
-        assert "UPDATE_ERROR: registry unreachable" in captured["context"]
+        assert "UPDATE_ERROR: updating com.example.mcp failed" in captured["context"]
+        assert "registry unreachable" in captured["context"]
 
 
 # ----------------------------------------------------------------------
