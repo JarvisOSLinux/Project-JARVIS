@@ -44,6 +44,18 @@ def _no_installed_servers(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _summaries_inline(monkeypatch):
+    """A rolling summary runs where it is asked for, not on a thread of its own.
+
+    Tests count the model's calls as they happen; the tests of the thread
+    (`tests/test_long_steps.py`) put it back.
+    """
+    from jarvis.llm import context_manager
+
+    monkeypatch.setattr(context_manager, "_in_background", lambda job: job())
+
+
+@pytest.fixture(autouse=True)
 def _no_llama_server(monkeypatch):
     """No test starts llama-server or downloads its model (#352).
 
