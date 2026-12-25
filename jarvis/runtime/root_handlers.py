@@ -6,9 +6,10 @@ import asyncio
 import json
 import re
 import time
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from logging import Logger
-from typing import Any, Callable, Sequence
+from typing import Any, AsyncIterator, Callable, Sequence
 
 from ..config import Config
 from ..core.secret_scrubber import redact_secrets, redaction_notice
@@ -1029,9 +1030,7 @@ async def on_confirmation_response(
     pending = app.confirmation.resolve(data)
     if pending is None:
         return
-    stop.claim_turn(app, pending.session_id)
-    async with turns.turn(app, pending.session_id, kept=True):
-        await _resume_after_confirmation(app, logger, pending)
+    await _resume_after_confirmation(app, logger, pending)
 
 
 def _confirm_outcome(pending: Any) -> tuple[str, str]:
@@ -1068,7 +1067,24 @@ def _denial_note(pending: Any) -> str:
     return f"\nUSER_DENIAL: Action {denied} was denied by the user"
 
 
+@asynccontextmanager
+async def _card_turn(app: Any, pending: Any) -> AsyncIterator[None]:
+    """A turn kept to the card's request, which /stop can cancel."""
+    stop.claim_turn(app, pending.session_id)
+    async with turns.turn(app, pending.session_id, kept=True):
+        yield
+
+
 async def _resume_after_confirmation(app: Any, logger: Logger, pending: Any) -> None:
+    """Close the card, send what was approved, and give the model a turn if needed.
+
+    What was approved goes out at once, outside any turn: turns run one at a
+    time, whichever request they are for, and in Test C (2026-12-12) an
+    approval given while two other requests' turns ran went out 96 s later,
+    its card open on every other screen until then. Only what the model is
+    told (a refusal, a send that failed) waits for a turn, kept to the
+    card's request.
+    """
     action_events.end(app, f"confirm:{pending.request_id}", *_confirm_outcome(pending))
     ended_meanwhile = turns.take_ended_under_card(app, pending.session_id)
 
@@ -1098,11 +1114,12 @@ async def _resume_after_confirmation(app: Any, logger: Logger, pending: Any) -> 
         return
 
     if pending.denied_tools and not pending.approved_tasks:
-        context = build_root_context(app, logger) + _denial_note(pending)
-        response = await ask_llm(
-            app, logger, context, tag="root-confirmation-denied", mode="root"
-        )
-        await app._act_on_root_response(response)
+        async with _card_turn(app, pending):
+            context = build_root_context(app, logger) + _denial_note(pending)
+            response = await ask_llm(
+                app, logger, context, tag="root-confirmation-denied", mode="root"
+            )
+            await app._act_on_root_response(response)
         return
 
     if pending.approved_tasks:
@@ -1179,16 +1196,17 @@ async def _resume_after_confirmation(app: Any, logger: Logger, pending: Any) -> 
             )
             return
 
-        context = build_root_context(app, logger)
-        if send_error:
-            context += f"\nDISPATCH_ERROR: {compact_payload_for_llm(result)}"
-        else:
-            context += f"\nDISPATCH_RESULT: {compact_payload_for_llm(result)}"
+        async with _card_turn(app, pending):
+            context = build_root_context(app, logger)
+            if send_error:
+                context += f"\nDISPATCH_ERROR: {compact_payload_for_llm(result)}"
+            else:
+                context += f"\nDISPATCH_RESULT: {compact_payload_for_llm(result)}"
 
-        if pending.denied_tools:
-            context += _denial_note(pending)
+            if pending.denied_tools:
+                context += _denial_note(pending)
 
-        response = await ask_llm(
-            app, logger, context, tag="root-confirmation-result", mode="root"
-        )
-        await app._act_on_root_response(response)
+            response = await ask_llm(
+                app, logger, context, tag="root-confirmation-result", mode="root"
+            )
+            await app._act_on_root_response(response)

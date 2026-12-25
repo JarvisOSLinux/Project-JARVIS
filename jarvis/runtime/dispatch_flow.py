@@ -9,7 +9,7 @@ import shlex
 import time
 import uuid
 from logging import Logger
-from typing import Any, Optional
+from typing import Any, Iterator, Optional
 
 import jsonschema
 
@@ -20,7 +20,11 @@ from . import action_events, turns
 from .goal_updates import ENDED_CARD
 from .llm_bridge import ask_llm
 from .output_hooks import emit_activity, persist_assistant_turn
-from .root_context import build_root_context, compact_payload_for_llm
+from .root_context import (
+    build_root_context,
+    compact_payload_for_llm,
+    installed_manifests,
+)
 
 # Signal window text line: "[14:11:04] PID 2 INIT server tool {...}". Anchored
 # to the line's start: the INIT message carries the task's params, and a param
@@ -81,6 +85,8 @@ def _tool_labels(tasks: list[dict[str, Any]]) -> list[str]:
 _MESSAGE_FIELD = re.compile(r'"message"\s*:\s*"((?:[^"\\]|\\.)*)"')
 _FAILED_CALL = "Error: dmcp invocation failed: "
 _GIST_CHARS = 600
+# What a card says about a call before it, so the call itself stays readable.
+_NOTE_CHARS = 160
 
 
 def _answer_gist(text: str) -> str:
@@ -377,7 +383,9 @@ async def dispatch_send(
     _no_timeouts(tasks)
     # Each server's manifest is read at most once in this dispatch.
     manifests: dict = {}
-    refused = await _guard_shell_tasks(app, logger, tasks, manifests)
+    refused = await _guard_shell_tasks(
+        app, logger, tasks, manifests, goal_id=session_id
+    )
     if refused:
         logger.warning(f"JARVIS: {refused}")
         return {"error": refused}
@@ -464,6 +472,8 @@ async def dispatch_send(
     repeat = _done_before(app, session_id, tools_needing_confirmation, fingerprint)
     if repeat:
         return {"error": repeat}
+    _note_failed_before(app, session_id, tools_needing_confirmation)
+    _note_waiting_alongside(app, session_id, tools_needing_confirmation)
 
     request_id = str(uuid.uuid4())[:8]
     notification_silent = tools_needing_confirmation[0].get(
@@ -666,7 +676,7 @@ def _done_before(
         )
         if at:
             when = time.strftime("%H:%M", time.localtime(at))
-            detail["note"] = f"already done at {when}; approving does it again"
+            _add_note(detail, f"already done at {when}; approving does it again")
             found.append(f"{detail['tool_name']} succeeded at {when}")
     told = getattr(app, "_told_done_before", None)
     if told is None:
@@ -681,6 +691,100 @@ def _done_before(
         "be done again, send the same batch again (the approval card will say "
         "it was done before) and tell the user why; otherwise drop it."
     )
+
+
+def _add_note(detail: dict[str, Any], note: str) -> None:
+    """Add to what the card says about this call (`describe_tool_call`)."""
+    before = detail.get("note")
+    detail["note"] = f"{before}; {note}" if before else note
+
+
+def _clip(text: str, limit: int) -> str:
+    text = " ".join(str(text).split())
+    return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
+
+
+def _note_failed_before(
+    app: Any, goal_id: Optional[str], details: list[dict[str, Any]]
+) -> None:
+    """Say on the card what failed last in its request, and why.
+
+    Test B (2026-12-12): `pacman -S --noconfirm htop-git` failed (it is an AUR
+    package), the model searched and then asked to install `htop`, another
+    package. The card showed only the new command, and the user approved it
+    without seeing that it stood in for the one asked for.
+    """
+    goal = app.goals.get_goal(goal_id) if goal_id else None
+    log = getattr(getattr(app, "sessions", None), "blocks", None)
+    chat = getattr(goal, "chat_session", None)
+    if goal is None or log is None or not chat:
+        return
+    mine = {f"tool:{pid}" for pid in goal.task_pids}
+    failed = [
+        b
+        for b in log.read(chat, 200)
+        if b.get("kind") == "tool"
+        and b.get("status") == "failed"
+        and b.get("id") in mine
+        and (b.get("started_at") or b.get("at") or 0) >= goal.created_at
+    ]
+    if not failed:
+        return
+    last = failed[-1]
+    output = str(last.get("output") or "").strip()
+    output = output.removeprefix(_FAILED_CALL.strip())
+    lines = _answer_gist(output).splitlines()
+    why = next((line.strip() for line in lines if line.strip()), "no output")
+    why = _clip(why, _NOTE_CHARS)
+    for detail in details:
+        task = detail["task"]
+        same = last.get("title") == action_events.tool_title(task) and last.get(
+            "detail"
+        ) == action_events.tool_detail(task.get("params"))
+        if same:
+            when = time.strftime("%H:%M", time.localtime(last.get("at") or 0))
+            _add_note(detail, f"this call failed at {when}: {why}")
+        else:
+            what = _clip(last.get("detail") or last.get("title") or "?", _NOTE_CHARS)
+            _add_note(detail, f"after {what} failed: {why}")
+
+
+def _note_waiting_alongside(
+    app: Any, goal_id: Optional[str], details: list[dict[str, Any]]
+) -> None:
+    """Say on the card that a card for the same tool already waits in the chat.
+
+    Test C (2026-12-12): asked to move an event while the card creating it
+    still waited, the model asked to create a second one at the new time.
+    Both cards read create-calendar-event, the user approved both, and the
+    calendar got two events.
+    """
+    goal = app.goals.get_goal(goal_id) if goal_id else None
+    chat = getattr(goal, "chat_session", None) or getattr(
+        getattr(app, "sessions", None), "current_id", None
+    )
+    waiting = app.confirmation.list_pending()
+    if not chat or not isinstance(waiting, list):
+        return
+    lines = [
+        (name, line)
+        for card in waiting
+        if card.get("chat_session") == chat
+        for name, line in zip(
+            card.get("tool_names") or [], card.get("tool_lines") or []
+        )
+    ]
+    for detail in details:
+        name = detail.get("tool_name")
+        for other, line in lines:
+            if other == name:
+                shown = line.split("  ⚠ ")[0].removeprefix(f"{name}: ")
+                tool = action_events.tool_title(detail["task"])
+                _add_note(
+                    detail,
+                    f"another card for {tool} still waits: {_clip(shown, _NOTE_CHARS)}",
+                )
+                break
 
 
 async def _refuse_forbidden(
@@ -1359,7 +1463,9 @@ def _runs_jarvis_cli(task: dict) -> bool:
     return isinstance(line, str) and _line_starts_jarvis(line)
 
 
-async def _guard_shell_tasks(app: Any, logger: Logger, tasks: list, seen: dict) -> str:
+async def _guard_shell_tasks(
+    app: Any, logger: Logger, tasks: list, seen: dict, goal_id: Optional[str] = None
+) -> str:
     """Make a batch's shell calls runnable; refuse JARVIS's own CLI, two root calls.
 
     First, a batch that runs the jarvis CLI on any shell server is refused
@@ -1376,7 +1482,8 @@ async def _guard_shell_tasks(app: Any, logger: Logger, tasks: list, seen: dict) 
     fresh name), and then more than one root call is refused. Each call to a
     root server raises its own polkit password prompt, and polkit refuses a
     second while one is open ("Not authorized … This incident has been
-    reported" within 0.4 s). Returns the refusal, or "".
+    reported" within 0.4 s). Before that, a root call on the user's own files
+    is sent back once (`_home_files_as_root`). Returns the refusal, or "".
     """
     own = [t for t in tasks if _runs_jarvis_cli(t)]
     if own:
@@ -1413,6 +1520,9 @@ async def _guard_shell_tasks(app: Any, logger: Logger, tasks: list, seen: dict) 
     _one_run_per_command(tasks)
     _package_jobs(tasks)
     root = [t for t in tasks if any(t is r for r in root)]
+    sent_back = _home_files_as_root(app, root, goal_id)
+    if sent_back:
+        return sent_back
     if len(root) < 2:
         return ""
     emit_activity(app, "Sent back: two root commands at once", kind="dispatch")
@@ -1423,6 +1533,102 @@ async def _guard_shell_tasks(app: Any, logger: Logger, tasks: list, seen: dict) 
         "computer, and polkit refuses a second request while one is open, so "
         "they cannot run together. Nothing in this batch was sent. Send one, and "
         f"the next after its result comes back: {listing}."
+    )
+
+
+# A path in a parameter: `~` or `~name`, $HOME, or an absolute path. Not a
+# slash inside a word, a URL or a relative path.
+_PATH_IN_TEXT = re.compile(
+    r"(?<![\w.:/~$-])(~[\w.-]*|\$HOME\b|\$\{HOME\}|/)([^\s'\";|&<>()`]*)"
+)
+_NOT_FILES = {"/dev/null", "/dev/stdin", "/dev/stdout", "/dev/stderr"}
+
+
+def _strings(value: Any) -> Iterator[str]:
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, dict):
+        for item in value.values():
+            yield from _strings(item)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            yield from _strings(item)
+
+
+def _only_home_files(params: Any) -> bool:
+    """Whether the parameters name paths, all of them in the user's home."""
+    home = os.path.expanduser("~")
+    user = os.path.basename(home)
+    inside = False
+    for text in _strings(params):
+        for head, rest in _PATH_IN_TEXT.findall(text):
+            if head == "/":
+                path = os.path.normpath("/" + rest)
+                if path in _NOT_FILES:
+                    continue
+                if path != home and not path.startswith(home + os.sep):
+                    return False
+            elif head.startswith("~") and head[1:] not in ("", user):
+                return False
+            inside = True
+    return inside
+
+
+def _as_the_user(tool: Any) -> list[str]:
+    """Installed servers that do not run as root and have a tool of this name."""
+    found = []
+    for sid, manifest in installed_manifests().items():
+        if manifest.get("scope") == "system":
+            continue
+        names = {
+            t.get("name") for t in manifest.get("tools") or [] if isinstance(t, dict)
+        }
+        if tool in names:
+            found.append(sid)
+    return found
+
+
+def _home_files_as_root(app: Any, root: list, goal_id: Optional[str]) -> str:
+    """Send back, once, a call to a root server that works on the user's files only.
+
+    Test B (2026-12-12): asked to delete ~/jarvis-test.txt, the model used the
+    root shell, which the chat had used for pacman. As root `~` is /root, so
+    the first rm failed; the second deleted the file as root. Both, and a
+    `pacman -Ss` search before them, asked for the password, for nothing a
+    user cannot do, and a file root writes in the home belongs to root after.
+    Sent again, the call goes on to the card: a root-owned file in the home
+    may need it.
+    """
+    mine = [t for t in root if _only_home_files(t.get("params"))]
+    if not mine:
+        return ""
+    told = getattr(app, "_told_home_as_root", None)
+    if told is None:
+        told = app._told_home_as_root = set()
+    key = (goal_id, _batch_fingerprint(mine))
+    if key in told:
+        return ""
+    told.add(key)
+    emit_activity(app, "Sent back: a root command on your own files", kind="dispatch")
+    listing = "; ".join(
+        f"{action_events.tool_title(t)}: "
+        f"{action_events.tool_detail(t.get('params')) or _root_label(t)}"
+        for t in mine
+    )
+    others = sorted({s for t in mine for s in _as_the_user(t.get("tool"))})
+    where = (
+        f" ({', '.join(others)} has the same tool)"
+        if others
+        else ", if one is installed"
+    )
+    return (
+        f"Dispatch refused: {listing} goes to a server that runs every call as "
+        "root, and it works only on files in the user's home. As root, ~ and "
+        "$HOME are /root; the user's own files need no root, and no password; "
+        "and a file root writes in the home belongs to root afterwards. Nothing "
+        "was sent and the user was not asked. Send it to a server that runs as "
+        f"the user{where}. Only if it does need root (a file root owns, say), "
+        "send the same call again: it will go to the user's approval as usual."
     )
 
 
