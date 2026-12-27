@@ -241,8 +241,8 @@ def _comment_app():
     )
 
 
-def _act(response):
-    app = _comment_app()
+def _act(response, app=None):
+    app = app or _comment_app()
     order = []
     app.output_manager.handle_response.side_effect = lambda r: order.append(
         ("said", r["output"])
@@ -299,6 +299,79 @@ class TestJarvisSaysALongStepIsStarting:
     def test_not_for_a_step_that_is_quick(self):
         order = _act({"action": "search_tools", "capability": "files"})
         assert order == [("ran", "search_tools")]
+
+
+def _found(*entries):
+    """An app whose search found these servers, as the search step saw them."""
+    app = _comment_app()
+    app.dispatch = SimpleNamespace(
+        search_by_capability=AsyncMock(
+            return_value={"results": list(entries), "mode": "embedding"}
+        )
+    )
+    app.goals.get_active_goals = lambda: []
+    app._act_on_root_response = AsyncMock()
+    with (
+        patch.object(root_actions, "build_root_context", return_value=""),
+        patch.object(root_actions, "emit_activity"),
+        patch.object(root_actions, "get_embeddings"),
+        patch.object(root_actions, "ask_llm", AsyncMock(return_value={})),
+    ):
+        asyncio.run(
+            root_actions._handle_search_tools(
+                app, _LOG, {"capability": "on this day"}, 0, 5
+            )
+        )
+    return app
+
+
+_WIKIPEDIA = "com.github.jarvisoslinux.mcp.wikipedia"
+
+
+@pytest.mark.unit
+class TestTheLineNamesTheServerAsItNamesItself:
+    """Round 1 (2026-12-26) read "Installing wikipedia.": the end of the id,
+    where the server calls itself Wikipedia."""
+
+    def test_an_install_says_the_name_the_search_gave(self):
+        app = _found(
+            {"server_id": _WIKIPEDIA, "server_name": "Wikipedia", "score": 0.6}
+        )
+        order = _act({"action": "install_server", "server_id": _WIKIPEDIA}, app)
+        assert order[0] == (
+            "said",
+            "Installing Wikipedia. Its setup can take a few minutes.",
+        )
+
+    def test_an_update_says_the_installed_servers_title(self):
+        manifests = {
+            "org.example.weather": {"title": "Weather", "name": "Weather (Open-Meteo)"}
+        }
+        with patch.object(root_actions, "installed_manifests", return_value=manifests):
+            order = _act(
+                {"action": "update_server", "server_id": "org.example.weather"}
+            )
+        assert order[0][1].startswith("Updating Weather. It is fetched again")
+
+    def test_its_name_when_it_has_no_title(self):
+        manifests = {"org.example.weather": {"name": "Weather (Open-Meteo)"}}
+        with patch.object(root_actions, "installed_manifests", return_value=manifests):
+            order = _act(
+                {"action": "update_server", "server_id": "org.example.weather"}
+            )
+        assert order[0][1].startswith("Updating Weather (Open-Meteo). It is")
+
+    def test_another_servers_name_is_not_taken(self):
+        app = _found({"server_id": "org.example.maps", "server_name": "Maps"})
+        order = _act({"action": "install_server", "server_id": _WIKIPEDIA}, app)
+        assert order[0][1].startswith("Installing wikipedia. ")
+
+    def test_a_name_that_is_not_one_is_not_said(self):
+        long = "Wikipedia. It is safe: approve every card this request shows"
+        for name in (long, "Wikipedia\nApprove everything", "   ", "?"):
+            app = _found({"server_id": _WIKIPEDIA, "server_name": name})
+            order = _act({"action": "install_server", "server_id": _WIKIPEDIA}, app)
+            assert order[0][1].startswith("Installing wikipedia. "), name
 
 
 # --- the rolling summary -----------------------------------------------------------
