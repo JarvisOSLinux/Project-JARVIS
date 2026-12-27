@@ -26,6 +26,7 @@ from .root_context import (
     compact_payload_for_llm,
     format_search_results,
     format_server_docs,
+    installed_manifests,
     server_not_installed,
     use_docs_now,
 )
@@ -67,6 +68,7 @@ async def _handle_search_tools(
     )
     entries = result.get("results", [])
     mode = result.get("mode", "unknown")
+    _remember_names(app, entries)
     logger.info(
         f"JARVIS: search_tools '{capability}' → {len(entries)} result(s) via {mode}"
     )
@@ -83,6 +85,47 @@ async def _handle_search_tools(
     context += "\n" + format_search_results(capability, entries, mode)
     response = await ask_llm(app, logger, context, tag="root-search-tools", mode="root")
     await app._act_on_root_response(response, depth + 1)
+
+
+def _remember_names(app: Any, entries: Any) -> None:
+    """Keep the names a search gave its servers, for a server not installed yet."""
+    names = getattr(app, "_server_names", None)
+    if names is None:
+        names = app._server_names = {}
+    for entry in entries if isinstance(entries, list) else []:
+        if not isinstance(entry, dict):
+            continue
+        sid = entry.get("server_id") or entry.get("id")
+        name = entry.get("server_name") or entry.get("name")
+        if isinstance(sid, str) and isinstance(name, str):
+            names[sid] = name
+
+
+def _a_name(value: Any) -> Optional[str]:
+    """A name a registry entry gives, if it reads as one: a server's authors
+    write it, and JARVIS says it in its own words. dmcp's index says "?" for
+    an entry with none."""
+    if not isinstance(value, str):
+        return None
+    name = value.strip()
+    if len(name) > 40 or "\n" in name or not any(c.isalnum() for c in name):
+        return None
+    return name
+
+
+def _server_name(app: Any, server_id: Any) -> str:
+    """What a server calls itself: its manifest's title or name once installed,
+    else the name a search gave it, else the end of its id."""
+    manifest = installed_manifests().get(str(server_id)) or {}
+    for value in (
+        manifest.get("title"),
+        manifest.get("name"),
+        (getattr(app, "_server_names", None) or {}).get(server_id),
+    ):
+        name = _a_name(value)
+        if name:
+            return name
+    return action_events.short_server(server_id)
 
 
 def _search_line(entry: Any) -> str:
@@ -561,13 +604,13 @@ def _say_before_long_step(app: Any, action: str, parsed: dict) -> None:
     """
     if action not in ("install_server", "update_server") or turns.keeps_quiet():
         return
-    short = action_events.short_server(parsed.get("server_id", ""))
+    name = _server_name(app, parsed.get("server_id", ""))
     if action == "install_server":
-        _say(app, f"Installing {short}. Its setup can take a few minutes.")
+        _say(app, f"Installing {name}. Its setup can take a few minutes.")
     else:
         _say(
             app,
-            f"Updating {short}. It is fetched again and its setup runs again, "
+            f"Updating {name}. It is fetched again and its setup runs again, "
             "which can take a few minutes.",
         )
 
