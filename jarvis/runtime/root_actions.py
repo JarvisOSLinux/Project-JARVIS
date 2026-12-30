@@ -902,8 +902,8 @@ async def _handle_web_search(
     depth: int,
     max_chain_depth: int,
 ) -> None:
-    from .daemon_thread import run_in_daemon_thread
     from . import web_access
+    from .daemon_thread import run_in_daemon_thread
 
     query = parsed["query"]
     if not Config.WEB_SEARCH_ENABLED:
@@ -938,8 +938,8 @@ async def _handle_web_fetch(
     depth: int,
     max_chain_depth: int,
 ) -> None:
-    from .daemon_thread import run_in_daemon_thread
     from . import web_access
+    from .daemon_thread import run_in_daemon_thread
 
     url = parsed["url"]
     if not Config.WEB_FETCH_ENABLED:
