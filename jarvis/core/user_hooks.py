@@ -200,6 +200,23 @@ def _env(hook: dict) -> dict:
     return env
 
 
+def _kill_group(proc: Any) -> None:
+    """Kill the hook and everything it started.
+
+    Killing only the shell leaves `sleep 60` (in `sh -c 'sleep 60'`) holding
+    the pipes, and communicate() then waits out the full sleep -- the CI
+    runner showed 60 s against a 1 s timeout. A process group of its own
+    fixes that.
+    """
+    try:
+        if hasattr(os, "killpg"):
+            os.killpg(proc.pid, 9)
+        else:
+            proc.kill()
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
 async def _run_one(hook: dict, payload: str) -> dict:
     """Run one hook. Returns {"id", "code", "out", "error"}; never raises."""
     proc = None
@@ -210,6 +227,7 @@ async def _run_one(hook: dict, payload: str) -> dict:
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             env=_env(hook),
+            start_new_session=True,
         )
         out, err = await asyncio.wait_for(
             proc.communicate(payload.encode()), timeout=hook["timeout"]
@@ -222,26 +240,22 @@ async def _run_one(hook: dict, payload: str) -> dict:
         }
     except asyncio.TimeoutError:
         if proc is not None:
+            _kill_group(proc)
             try:
-                proc.kill()
-                await proc.wait()
+                await asyncio.wait_for(proc.wait(), timeout=2)
             except Exception:
                 pass
         return {"id": hook["id"], "code": None, "out": "", "error": "timed out"}
     except asyncio.CancelledError:
         # /stop during a hung hook must not leave the script running.
         if proc is not None:
-            try:
-                proc.kill()
-                await proc.wait()
-            except Exception:
-                pass
+            _kill_group(proc)
         raise
     except Exception as e:
         if proc is not None:
+            _kill_group(proc)
             try:
-                proc.kill()
-                await proc.wait()
+                await asyncio.wait_for(proc.wait(), timeout=2)
             except Exception:
                 pass
         return {"id": hook["id"], "code": None, "out": "", "error": str(e)}
