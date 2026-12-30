@@ -334,6 +334,7 @@ jarvis
 | `jarvis confirm [approve <id> [0,2]\|deny <id>\|approve-all]` | List/resolve pending TLA tool confirmations; the optional index list approves only those items of a batch |
 | `jarvis sudo [enable\|disable]` | Manage sudo access for privileged tools |
 | `jarvis model pull\|list\|rm <user/repo[:quant]>` | Download, list or delete local GGUF models |
+| `jarvis completion bash\|zsh` | Print the shell completion script (`eval "$(jarvis completion bash)"`, or put the zsh one in `$fpath` as `_jarvis`) |
 | `jarvis --help` | Show help message |
 
 ### **Dual Input (Two Terminals)**

@@ -7,7 +7,7 @@ name = "project-jarvis"
 dynamic = ["version"]
 description = "AI-Native Voice Assistant with Concurrent Task Dispatch"
 readme = "README.md"
-license = "GPL-3.0-only"
+license = "AGPL-3.0-only AND LicenseRef-AGPLNC-1.0"
 authors = [
     {name = "YakupAtahanov", email = "yakup.atahanow.b@gmail.com"},
 ]

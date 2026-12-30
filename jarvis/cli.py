@@ -11,6 +11,8 @@ Usage:
     jarvis text               # Set text output mode
     jarvis voice              # Set voice output mode
     jarvis output-type        # Show current output mode
+    jarvis completion bash    # Print bash completion script
+    jarvis completion zsh     # Print zsh completion script
 """
 
 import asyncio
@@ -31,6 +33,7 @@ from .config import (
 )
 from .core.logger import JarvisLogger, get_logger
 from .core.providers import (
+    TYPES,
     add_provider,
     edit_provider,
     list_providers,
@@ -1391,6 +1394,14 @@ def show_usage() -> None:
     print("  jarvis providers remove <name>                      # Remove provider")
     print("  jarvis providers move <name> <position>             # Reorder priority")
     print("  jarvis providers edit <name> --model <model>        # Update a field")
+    print()
+    print("Shell Completion:")
+    print(
+        "  jarvis completion bash                  # Print bash completion (source it)"
+    )
+    print(
+        "  jarvis completion zsh                   # Print zsh completion (put on fpath)"
+    )
 
 
 def _has_llm_configured() -> bool:
@@ -1602,6 +1613,21 @@ def main() -> None:
     elif command == "providers":
         _cmd_providers()
 
+    elif command == "completion":
+        if len(sys.argv) < 3:
+            print("Error: Missing shell argument")
+            print("Usage: jarvis completion bash|zsh")
+            sys.exit(1)
+        shell = sys.argv[2]
+        if shell == "bash":
+            _cmd_completion_bash()
+        elif shell == "zsh":
+            _cmd_completion_zsh()
+        else:
+            print(f"Error: Unknown shell '{shell}'")
+            print("Usage: jarvis completion bash|zsh")
+            sys.exit(1)
+
     elif command == "constraints":
         _cmd_constraints()
 
@@ -1623,3 +1649,305 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
+
+# One table for both shells: main commands with a one-line description, and
+# each command's second-word subcommands. Mirrors the dispatch in main().
+_COMMANDS = [
+    ("run", "Start dual-input mode (voice + socket, or chat)"),
+    ("tui", "Interactive TUI"),
+    ("chat", "Interactive text chat"),
+    ("send", "Send a message to the running daemon"),
+    ("ask", "Ask a single question"),
+    ("text", "Set text output mode"),
+    ("voice", "Set voice output mode"),
+    ("output-type", "Show current output mode"),
+    ("history-reset", "History reset after each response"),
+    ("sudo", "Sudo access management"),
+    ("confirm", "Review pending confirmations"),
+    ("setups", "Pending server setups"),
+    ("web", "Phone access gateway"),
+    ("model", "Local GGUF models"),
+    ("providers", "Provider pool"),
+    ("constraints", "List active constraints"),
+    ("constrain", "Add a path-prefix deny constraint"),
+    ("unconstrain", "Remove a constraint by id"),
+    ("completion", "Generate shell completion"),
+]
+
+_PROVIDER_TYPES = " ".join(TYPES)
+_WEB_ROLES = "guest trusted owner"  # web_gateway.ROLES
+
+# `jarvis providers` lists on its own — `list` is not a subcommand;
+# `setups list` is. Checked against the handlers, not the help text.
+_SUBCOMMANDS = {
+    "providers": "add remove move edit",
+    "confirm": "approve deny approve-all",
+    "setups": "list fill cancel edit",
+    "web": "start allow revoke list",
+    "model": "pull list rm",
+    "history-reset": "on off",
+    "sudo": "enable disable",
+    "completion": "bash zsh",
+}
+
+# What may follow a subcommand: (command, subcommand) -> {position: rule},
+# position counted in arguments after the subcommand (1 = the third word of
+# the line). "later" is the rule for every position past the listed ones; a
+# None key sub belongs to a command with no subcommands (unconstrain <id>).
+# Rules: "S:words" static words, "D:source" the dynamic list of that name
+# (see _LISTS), "F" the (command, subcommand)'s --flags below.
+_AFTER = {
+    ("providers", "add"): {1: "F", 2: "F", 3: "F"},
+    ("providers", "remove"): {1: "D:provider-names"},
+    ("providers", "move"): {1: "D:provider-names"},
+    ("providers", "edit"): {1: "D:provider-names", "later": "F"},
+    ("confirm", "approve"): {1: "D:confirmation-ids"},
+    ("confirm", "deny"): {1: "D:confirmation-ids"},
+    ("setups", "fill"): {1: "D:setup-refs"},
+    ("setups", "cancel"): {1: "D:setup-refs"},
+    ("web", "allow"): {1: "D:web-logins", 2: "S:" + _WEB_ROLES},
+    ("web", "revoke"): {1: "D:web-logins"},
+    ("model", "rm"): {1: "D:model-specs"},
+    ("unconstrain", None): {1: "D:constraint-ids"},
+}
+
+_FLAGS = {
+    ("providers", "add"): "--type --model --name --url --key --temperature --vision",
+    ("providers", "edit"): "--model --url --key --type --vision",
+}
+
+# Dynamic completions: name -> (the jarvis command listing them, the sed that
+# cuts the words out of its output). Patterns match what the CLI prints.
+_LISTS = {
+    "confirmation-ids": ("confirm", r"s/^  \[\([^]]*\)\].*/\1/p"),
+    "constraint-ids": ("constraints", r"s/^  #\([0-9]*\).*/\1/p"),
+    "model-specs": ("model list", r"s/^  \([^ ]*\)  (.*/\1/p"),
+    "provider-names": ("providers", r"s/^  \[[0-9]*\] //p"),
+    "setup-refs": ("setups", r"s/^  \([0-9]*\)\..*/\1/p"),
+    "web-logins": ("web list", r"s/^  \([^ ]*\).*/\1/p"),
+}
+
+
+def _completion_list_function() -> str:
+    lines = ["_jarvis_list() {", '  case "$1" in']
+    for name, (argv, sed) in _LISTS.items():
+        lines.append(f"    {name}) jarvis {argv} 2>/dev/null | sed -n '{sed}' ;;")
+    lines += ["  esac", "}"]
+    return "\n".join(lines)
+
+
+def _rule_words_bash(cmd, sub, rule):
+    if rule == "F":
+        return _FLAGS[(cmd, sub)]
+    if rule.startswith("D:"):
+        return f"$(_jarvis_list {rule[2:]})"
+    return rule[2:]  # S:words
+
+
+def _rule_lines_bash(cmd, sub, rules, base, indent):
+    """bash if/else for one position table; base = COMP_WORDS index of the
+    subcommand's first argument (2 with a subcommand, 1 without)."""
+    later = rules.get("later")
+    exact = sorted((p, r) for p, r in rules.items() if isinstance(p, int))
+
+    def word(rule):
+        return _rule_words_bash(cmd, sub, rule)
+
+    if not exact:
+        return [f'{indent}words_sub="{word(later)}"']
+    if len(exact) > 1 and len({r for _, r in exact}) == 1 and later is None:
+        return [f'{indent}words_sub="{word(exact[0][1])}"']
+    lines = []
+    for i, (pos, rule) in enumerate(exact):
+        kw = "if" if i == 0 else "elif"
+        lines.append(
+            f'{indent}{kw} (( COMP_CWORD == {base + pos} )); then words_sub="{word(rule)}"'
+        )
+    tail = f'else words_sub="{word(later)}"; fi' if later else "fi"
+    lines.append(f"{indent}{tail}")
+    return lines
+
+
+def _bash_case_bodies() -> str:
+    out = []
+    for cmd, _ in _COMMANDS:
+        subs = _SUBCOMMANDS.get(cmd)
+        per_sub = {sub or "": rules for (c, sub), rules in _AFTER.items() if c == cmd}
+        if not subs and not per_sub:
+            continue
+        groups = {}
+        for sub in (subs or "").split():
+            if sub in per_sub:
+                groups.setdefault(
+                    repr(sorted(per_sub[sub].items(), key=str)), []
+                ).append(sub)
+        out.append(f"    {cmd})")
+        if subs:
+            out.append(f'      if (( COMP_CWORD == 2 )); then words_sub="{subs}"')
+            if groups:
+                out.append("      else")
+                out.append('        case "$sub" in')
+                for key, names in groups.items():
+                    sub = names[0]
+                    out.append(f"          {'|'.join(names)})")
+                    if sub in ("add", "edit"):
+                        out.append(
+                            '            if [[ "$prev" == "--vision" ]]; then words_sub="true false"; fi'
+                        )
+                    out.extend(
+                        _rule_lines_bash(cmd, sub, per_sub[sub], 2, "            ")
+                    )
+                    out.append("          ;;")
+                out.append("        esac")
+            out.append("      fi")
+        else:
+            out.extend(_rule_lines_bash(cmd, "", per_sub[""], 1, "      "))
+        out.append("      ;;")
+    return "\n".join(out)
+
+
+def _cmd_completion_bash() -> None:
+    """Generate bash completion for jarvis."""
+    commands = " ".join(name for name, _ in _COMMANDS)
+    print(
+        "\n".join(
+            [
+                "# bash completion for jarvis",
+                _completion_list_function(),
+                "",
+                "_jarvis_completions() {",
+                "  local cur prev sub words_sub",
+                '  cur="${COMP_WORDS[COMP_CWORD]}"',
+                '  prev="${COMP_WORDS[COMP_CWORD-1]}"',
+                '  sub="${COMP_WORDS[2]}"',
+                '  words_sub=""',
+                '  case "$prev" in',
+                f'    --type) words_sub="{_PROVIDER_TYPES}" ;;',
+                '    --vision) words_sub="true false" ;;',
+                "    --*) COMPREPLY=(); return ;;",
+                "  esac",
+                '  if [[ -z "$words_sub" ]]; then',
+                '    case "${COMP_WORDS[1]}" in',
+                '      constrain) (( COMP_CWORD == 2 )) && COMPREPLY=($(compgen -f -- "$cur")) && return ;;',
+                _bash_case_bodies(),
+                f'      *) if (( COMP_CWORD == 1 )); then words_sub="{commands}"; fi ;;',
+                "    esac",
+                "  fi",
+                '  COMPREPLY=($(compgen -W "$words_sub" -- "$cur"))',
+                "}",
+                "complete -F _jarvis_completions jarvis",
+            ]
+        )
+    )
+
+
+def _rule_words_zsh(cmd, sub, rule):
+    if rule == "F":
+        return "compadd -- " + _FLAGS[(cmd, sub)]
+    if rule.startswith("D:"):
+        return f"l=( $(_jarvis_list {rule[2:]}) ); (( ${{#l}} )) && compadd -a l"
+    return "compadd " + rule[2:]  # S:words
+
+
+def _rule_lines_zsh(cmd, sub, rules, base, indent):
+    """zsh if/else for one position table; base = the 1-based words position
+    the subcommand's first argument completes at (3 with a subcommand, 2
+    without)."""
+    later = rules.get("later")
+    exact = sorted((p, r) for p, r in rules.items() if isinstance(p, int))
+
+    def word(rule):
+        return _rule_words_zsh(cmd, sub, rule)
+
+    if not exact:
+        return [f"{indent}{word(later)}"]
+    if len(exact) > 1 and len({r for _, r in exact}) == 1 and later is None:
+        return [f"{indent}{word(exact[0][1])}"]
+    lines = []
+    for i, (pos, rule) in enumerate(exact):
+        kw = "if" if i == 0 else "elif"
+        lines.append(f"{indent}{kw} (( CURRENT == {base + pos} )); then {word(rule)}")
+    if later:
+        lines.append(f"{indent}else {word(later)}")
+    lines.append(f"{indent}fi")
+    return lines
+
+
+def _zsh_case_bodies() -> str:
+    out = []
+    for cmd, _ in _COMMANDS:
+        subs = _SUBCOMMANDS.get(cmd)
+        per_sub = {sub or "": rules for (c, sub), rules in _AFTER.items() if c == cmd}
+        if not subs and not per_sub:
+            continue
+        groups = {}
+        for sub in (subs or "").split():
+            if sub in per_sub:
+                groups.setdefault(
+                    repr(sorted(per_sub[sub].items(), key=str)), []
+                ).append(sub)
+        out.append(f"    {cmd})")
+        if subs:
+            out.append(f"      if (( CURRENT == 3 )); then compadd -- {subs}")
+            if groups:
+                out.append("      else")
+                out.append("        case $line[2] in")
+                for key, names in groups.items():
+                    sub = names[0]
+                    out.append(f"          {'|'.join(names)})")
+                    out.extend(
+                        _rule_lines_zsh(cmd, sub, per_sub[sub], 3, "            ")
+                    )
+                    out.append("          ;;")
+                out.append("        esac")
+            out.append("      fi ;;")
+        else:
+            out.extend(_rule_lines_zsh(cmd, "", per_sub[""], 2, "      "))
+            out.append("      ;;")
+    return "\n".join(out)
+
+
+def _cmd_completion_zsh() -> None:
+    """Generate zsh completion for jarvis."""
+    commands = "\n".join(f"    '{name}:{desc}'" for name, desc in _COMMANDS)
+    print(
+        "\n".join(
+            [
+                "#compdef jarvis",
+                "",
+                _completion_list_function(),
+                "",
+                "_jarvis() {",
+                "  local -a commands",
+                "  local line state sub prev",
+                "  local -a l",
+                "  commands=(",
+                commands,
+                "  )",
+                "  _arguments -C '1:command:->cmd' '*::argument:->args'",
+                "  case $state in",
+                "    cmd)",
+                "      _describe -t commands 'jarvis command' commands",
+                "      ;;",
+                "    args)",
+                "      sub=$line[1]",
+                "      prev=${words[CURRENT-1]}",
+                "      case $prev in",
+                f"        --type) compadd {_PROVIDER_TYPES}; return ;;",
+                "        --vision) compadd true false; return ;;",
+                "        --*) return ;;",
+                "      esac",
+                "      if (( CURRENT == 3 )) && [[ $sub == constrain ]]; then _files; return; fi",
+                "      case $sub in",
+                _zsh_case_bodies(),
+                "      esac",
+                "      ;;",
+                "  esac",
+                "}",
+                "",
+                '_jarvis "$@"',
+                "",
+            ]
+        )
+    )
