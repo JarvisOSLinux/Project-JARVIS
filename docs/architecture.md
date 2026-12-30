@@ -78,7 +78,7 @@ The runtime translates ROOT LLM JSON actions into side effects.
 | File | Role |
 |------|------|
 | `dispatch_flow.py` | Main event loop: dequeues events, calls ROOT LLM, routes actions |
-| `root_actions.py` | Handler for every ROOT action: respond, search_tools, dispatch, store, …; refuses anything that changes things while `core/plan_mode.py` is on |
+| `root_actions.py` | Handler for every ROOT action: respond, search_tools, dispatch, store, edit_file, subtask, web_search/web_fetch, …; refuses anything that changes things while `core/plan_mode.py` is on |
 | `root_context.py` | Assembles the context object (goals, memories, search results, etc.) injected into each ROOT LLM call |
 | `root_handlers.py` | Thin glue between dispatch signals (INIT/EXIT/REMIND) and root_actions |
 | `io.py` | Async IPC server for `jarvis send` and output-broadcast clients (delegates socket creation to `platform`) |
@@ -90,6 +90,8 @@ The runtime translates ROOT LLM JSON actions into side effects.
 | `session_commands.py` | Daemon-side session slash-commands (`/new`, `/sessions`, `/switch`, `/rename`, `/delete`, `/plan`) |
 | `output_hooks.py` | Activity lines, transcript persistence |
 | `voice_activation_thread.py` | Wake-word/STT background thread |
+| `subtask.py` | A brief handed to a child chain (subagent): its own goal and context, 8 steps, dispatch awaited inline; cannot nest, install, open a card or end the parent's request |
+| `web_access.py` | `web_search` (DuckDuckGo HTML) and `web_fetch`; every result fenced by a per-call nonce tag (with `core/net_guard.py` allowing only global addresses) |
 
 **ROOT LLM prompt:** Defined in `Config.LLM_ROOT_PROMPT` (`config.py`). Two variants — with and without contextor — selected by `ComponentFactory`. The prompt includes OS info, current date, and a strict JSON schema for all actions.
 
@@ -140,6 +142,10 @@ The Python dispatch layer bridges the ROOT LLM to the Rust `dispatch` binary.
 | `threat_level.py` | Host-side TLA threat classification (4 tiers, dangerous-tool floors, dangerous-payload heuristics) |
 | `sudo_manager.py` | Enable/disable the `jarvis` sudoers drop-in (sudo capability toggle, #158) |
 | `voice_state.py` | `VoiceState` — formal voice/response session state machine |
+| `plan_mode.py` | The read-only-until-approved switch (`/plan`); `READ_ONLY_ACTIONS` |
+| `user_hooks.py` | A user's shell hooks from `hooks.json`: `pre_tool` (exit 2 refuses, ahead of the confirmation gate) and `post_tool`; owner+mode checked, read once at startup |
+| `edit_proposal.py` | `edit_file`: a unified diff shown on the approval card, atomic write on approval, refuses when the file changed since preview |
+| `net_guard.py` | Outbound address policy: only global addresses, IPv6 forms embedding a private v4 refused, connected address checked (beats DNS rebinding) |
 
 **Confirmation system:** 4-tier threat classification (SAFE/ELEVATED/DANGEROUS/FORBIDDEN) is enforced in userspace by the TLA gate (`jarvis/core/threat_level.py` + `ConfirmationManager`) per `CONFIRMATION_MODE`; FORBIDDEN is refused in `dispatch_flow.dispatch_send` ahead of that gate in every mode, so `allow_all` cannot bypass it. The kernel policy engine (`jarvis_policy.c`, `/dev/jarvis`) mirrors the same tiers OS-side but is not consulted from the daemon's execution path today (`KernelClient.policy_check` has no callers). Channels in priority order: TUI modal > desktop notification (`notify-send` on Linux, `osascript` on macOS) > output socket > CLI stdin.
 
