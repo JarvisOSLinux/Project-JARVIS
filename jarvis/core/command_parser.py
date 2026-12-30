@@ -39,6 +39,8 @@ VALID_ACTIONS = {
     "web_fetch",
     # Root — a file edit shown as a diff before it is written (core/edit_proposal.py)
     "edit_file",
+    # Root — a brief handed to a child chain (runtime/subtask.py)
+    "subtask",
     # Root — per-server skill files (#202)
     "skill_write",
     # Root — read-only task/goal introspection (#191)
@@ -178,6 +180,8 @@ class TaskParser:
             return f", url={result.get('url')}"
         if action == "edit_file":
             return f", path={result.get('path')}"
+        if action == "subtask":
+            return f", brief='{result.get('brief', '')[:60]}'"
         if action == "skill_write":
             return (
                 f", server_id={result.get('server_id')}, "
@@ -289,6 +293,20 @@ def _parse_configure_server(response: Dict[str, Any]) -> Dict[str, Any]:
         "action": "configure_server",
         "server_id": str(server_id),
         "config": {str(k): str(v) for k, v in config.items()},
+        "goal_updates": response.get("goal_updates", []),
+    }
+
+
+@_parser("subtask")
+def _parse_subtask(response: Dict[str, Any]) -> Dict[str, Any]:
+    brief = str(response.get("brief") or response.get("task") or "").strip()
+    if not brief:
+        return {"error": "subtask requires a 'brief'", "raw": response}
+    if len(brief) > 4000:
+        return {"error": "the brief is over 4000 characters", "raw": response}
+    return {
+        "action": "subtask",
+        "brief": brief,
         "goal_updates": response.get("goal_updates", []),
     }
 

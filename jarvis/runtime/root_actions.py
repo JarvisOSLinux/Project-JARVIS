@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import secrets
@@ -897,6 +898,233 @@ async def _handle_analyze_image(
     await feed_root_summary(app, logger, "VISION_RESULT", result, depth)
 
 
+async def _web_search_result(app: Any, logger: Logger, parsed: dict) -> str:
+    """A web search as text, shared by ROOT and a subtask."""
+    from . import web_access
+    from .daemon_thread import run_in_daemon_thread
+
+    if not Config.WEB_SEARCH_ENABLED:
+        return "WEB_ERROR: native web search is off (WEB_SEARCH_ENABLED=false)"
+    emit_activity(app, f"Searching the web: {parsed['query'][:60]}…", kind="dispatch")
+    try:
+        rows = await run_in_daemon_thread(
+            web_access.search, parsed["query"], parsed["top_n"]
+        )
+    except Exception as e:
+        return f"WEB_ERROR: {e}"
+    return web_access.format_results(parsed["query"], rows)
+
+
+async def _web_fetch_result(app: Any, logger: Logger, parsed: dict) -> str:
+    """One page as fenced text, shared by ROOT and a subtask."""
+    from . import web_access
+    from .daemon_thread import run_in_daemon_thread
+
+    if not Config.WEB_FETCH_ENABLED:
+        return "WEB_ERROR: reading web pages is off (WEB_FETCH_ENABLED=false)"
+    emit_activity(app, f"Reading {parsed['url'][:60]}…", kind="dispatch")
+    try:
+        page = await run_in_daemon_thread(web_access.fetch, parsed["url"])
+    except Exception as e:
+        return f"WEB_ERROR: {e}"
+    return web_access.fenced("PAGE_TEXT", page["text"], note=page["note"])
+
+
+async def _handle_subtask(
+    app: Any,
+    logger: Logger,
+    parsed: dict,
+    depth: int,
+    max_chain_depth: int,
+) -> None:
+    """Run a brief as a child chain and feed its answer back to ROOT."""
+    from . import subtask
+
+    if subtask.active():
+        await feed_root_summary(
+            app, logger, "SUBTASK_RESULT", subtask.refusal("subtask"), depth
+        )
+        return
+
+    brief = parsed["brief"]
+    goal = app.goals.add_goal(
+        brief,
+        chat_session=getattr(getattr(app, "sessions", None), "current_id", None),
+    )
+    emit_activity(app, f"Subtask: {brief[:60]}…", kind="dispatch")
+    block = action_events.start(app, "subtask", f"Subtask: {brief[:60]}")
+    summary = ""
+    ok = True
+    try:
+        with subtask.running(goal.id):
+            summary = await _child_loop(app, logger, brief, goal, depth)
+    except asyncio.CancelledError:
+        ok = False
+        raise
+    except Exception as e:
+        ok = False
+        logger.warning(f"JARVIS: subtask failed: {e}")
+        summary = f"the subtask failed: {e}"
+    finally:
+        app.goals.complete_goal(goal.id, summary[:400] or "finished")
+        action_events.end(app, block, "ok" if ok else "failed", summary[:600])
+    await feed_root_summary(
+        app, logger, "SUBTASK_RESULT", compact_payload_for_llm(summary), depth
+    )
+
+
+async def _child_loop(
+    app: Any, logger: Logger, brief: str, goal: Any, depth: int
+) -> str:
+    """The child's own chain: ask, act, ask again, until it answers."""
+    from . import subtask
+
+    found: list[str] = []
+    for step in range(1, subtask.MAX_SUBTASK_STEPS + 1):
+        context = build_root_context(app, logger)
+        context += f"\nSUBTASK BRIEF: {brief}\n"
+        if found:
+            context += "\nWHAT YOU HAVE FOUND:\n" + "\n".join(found[-8:])
+        context += "\n" + subtask.note(step, subtask.MAX_SUBTASK_STEPS)
+        response = await ask_llm(app, logger, context, tag="root-subtask", mode="root")
+        parsed = app.task_parser.parse(response)
+        if "error" in parsed:
+            found.append(f"(a reply I could not read: {parsed['error']})")
+            continue
+        action = parsed["action"]
+        if action in ("respond", "wait"):
+            if action == "respond":
+                return str(parsed.get("output") or "").strip()[:4000]
+            continue
+        if action not in subtask.READ_ACTIONS:
+            found.append(subtask.refusal(action))
+            continue
+        try:
+            result = await _child_act(app, logger, parsed, depth)
+        except Exception as e:
+            found.append(f"{action} failed: {e}")
+            continue
+        if result:
+            found.append(result)
+    return "\n".join(found[-8:]) or "the subtask ran out of steps without an answer"
+
+
+async def _child_act(app: Any, logger: Logger, parsed: dict, depth: int) -> str:
+    """One read or dispatch action for the child; a line for its context."""
+    action = parsed["action"]
+    if action == "search_tools":
+        result = await app.dispatch.search_by_capability(
+            capability=parsed["capability"],
+            embeddings=get_embeddings(app),
+            top_k=parsed.get("top_k", 5),
+            min_score=parsed.get("min_score", 0.25),
+        )
+        _remember_names(app, result.get("results"))
+        return format_search_results(
+            parsed["capability"], result.get("results", []), result.get("mode", "?")
+        )
+    if action == "get_server_docs":
+        server_id = parsed["server_id"]
+        docs = await app.dispatch.list_server_tools(server_id)
+        return format_server_docs(server_id, docs)
+    if action == "status":
+        from .work import collect_work
+
+        return "WORK: " + compact_payload_for_llm(collect_work(app))
+    if action == "web_search":
+        result = await _web_search_result(app, logger, parsed)
+        return result
+    if action == "web_fetch":
+        return await _web_fetch_result(app, logger, parsed)
+    if action == "recall":
+        result = (
+            app.contextor.recall(
+                parsed["theme"], session_id=getattr(app.sessions, "current_id", None)
+            )
+            if app.contextor
+            else {"entries": []}
+        )
+        return "RECALL: " + compact_payload_for_llm(result)
+    if action == "search_memory":
+        result = (
+            app.contextor.semantic_search(
+                query=parsed["query"],
+                top_k=parsed.get("top_k", 5),
+                session_id=getattr(app.sessions, "current_id", None),
+            )
+            if app.contextor
+            else {"results": [], "available": False}
+        )
+        return "MEMORY: " + compact_payload_for_llm(result)
+    if action == "list_memory":
+        result = (
+            app.contextor.list_themes(
+                session_id=getattr(app.sessions, "current_id", None)
+            )
+            if app.contextor
+            else {"themes": []}
+        )
+        return "MEMORY: " + compact_payload_for_llm(result)
+    if action == "dispatch":
+        return await _child_dispatch(app, logger, parsed["tasks"], depth)
+    return ""
+
+
+async def _child_dispatch(app: Any, logger: Logger, tasks: list, depth: int) -> str:
+    """Send the child's tasks under its own goal, and read the results inline.
+
+    Inline because the child lives inside the parent's turn: its EXITs would
+    otherwise queue for a turn that cannot start until the child returns.
+    """
+    from . import subtask
+    from .dispatch_flow import (
+        _extract_pids_from_result,
+        dispatch_send,
+        note_dispatched_tools,
+    )
+
+    goal_id = subtask.child_goal_id()
+    result = await dispatch_send(app, logger, tasks, session_id=goal_id)
+    if isinstance(result, dict) and result.get("awaiting_confirmation"):
+        return (
+            "SUBTASK_NEEDS_APPROVAL: these tools need the user's approval, and a "
+            "subtask cannot ask for it. Tell the main assistant which call needs "
+            "approving."
+        )
+    if isinstance(result, dict) and "error" in result:
+        return f"DISPATCH_ERROR: {result['error']}"
+    pids = _extract_pids_from_result(result)
+    note_dispatched_tools(app, pids, tasks)
+    if not pids:
+        return "the tasks were sent, with no pids to wait on"
+    if goal_id:
+        app.goals.link_tasks(goal_id, pids)
+
+    window = await app.dispatch.wait_task(pids)
+    lines = _results_for(pids, window)
+    try:
+        app.events.mark_signals_seen(window)
+    except Exception:
+        logger.debug("JARVIS: subtask could not mark its signals seen")
+    return lines or "the tasks are still running; their result was not read"
+
+
+def _results_for(pids: list, window: Any) -> str:
+    """The EXIT lines for `pids` out of a dispatch signal window."""
+    rows = window if isinstance(window, list) else (window or {}).get("signals", [])
+    out = []
+    for row in rows if isinstance(rows, list) else []:
+        if not isinstance(row, dict):
+            continue
+        if row.get("pid") in pids and str(row.get("type", "")).upper() in (
+            "EXIT",
+            "TIMEOUT",
+            "KILL",
+        ):
+            out.append(str(row.get("output") or row.get("message") or row))
+    return "\n".join(out)[:4000]
+
+
 async def _handle_edit_file(
     app: Any,
     logger: Logger,
@@ -1447,6 +1675,8 @@ async def act_on_root_response(
 
     if action == "analyze_image":
         await _handle_analyze_image(app, logger, parsed, depth, max_chain_depth)
+    elif action == "subtask":
+        await _handle_subtask(app, logger, parsed, depth, max_chain_depth)
     elif action == "edit_file":
         await _handle_edit_file(app, logger, parsed, depth, max_chain_depth)
     elif action == "web_search":
