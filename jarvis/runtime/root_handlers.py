@@ -1095,6 +1095,44 @@ async def _card_turn(app: Any, pending: Any) -> AsyncIterator[None]:
         yield
 
 
+async def _resume_edit(app: Any, logger: Logger, pending: Any, edit: dict) -> None:
+    """Write an approved edit, or tell the model what the user refused."""
+    from ..core import edit_proposal
+
+    approved = not pending.denied_tools or bool(pending.approved_tasks)
+    if not approved:
+        async with _card_turn(app, pending):
+            context = build_root_context(app, logger) + _denial_note(pending)
+            response = await ask_llm(
+                app, logger, context, tag="root-edit-denied", mode="root"
+            )
+            await app._act_on_root_response(response)
+        return
+
+    target = edit["target"]
+    try:
+        edit_proposal.apply(target, edit["old"], edit["new"])
+    except edit_proposal.EditError as e:
+        async with _card_turn(app, pending):
+            context = build_root_context(app, logger) + f"\nEDIT_FAILED: {e}"
+            response = await ask_llm(
+                app, logger, context, tag="root-edit-failed", mode="root"
+            )
+            await app._act_on_root_response(response)
+        return
+
+    emit_activity(app, f"Edited {target}", kind="dispatch")
+    async with _card_turn(app, pending):
+        context = (
+            build_root_context(app, logger)
+            + f"\nEDIT_DONE: {target} was written. Tell the user in one line what changed."
+        )
+        response = await ask_llm(
+            app, logger, context, tag="root-edit-done", mode="root"
+        )
+        await app._act_on_root_response(response)
+
+
 async def _resume_after_confirmation(app: Any, logger: Logger, pending: Any) -> None:
     """Close the card, send what was approved, and give the model a turn if needed.
 
@@ -1107,6 +1145,11 @@ async def _resume_after_confirmation(app: Any, logger: Logger, pending: Any) -> 
     """
     action_events.end(app, f"confirm:{pending.request_id}", *_confirm_outcome(pending))
     ended_meanwhile = turns.take_ended_under_card(app, pending.session_id)
+
+    edit = (getattr(pending, "dispatch_context", None) or {}).get("edit")
+    if isinstance(edit, dict):
+        await _resume_edit(app, logger, pending, edit)
+        return
 
     logger.info(
         f"JARVIS: Confirmation resolved: id={pending.request_id}, "

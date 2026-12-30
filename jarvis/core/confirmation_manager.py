@@ -146,8 +146,14 @@ def _command(detail: Dict[str, Any]) -> str:
 
 
 def confirmation_line(detail: Dict[str, Any]) -> str:
-    """``<tool_name>: <rendered command>`` for one confirmation item (#186)."""
+    """``<tool_name>: <rendered command>`` for one confirmation item (#186).
+
+    An edit's diff (``preview``) is shown as it is: it is the thing being
+    approved, and squeezing it onto one 200-character line would hide it.
+    """
     tool_name = detail.get("tool_name", "?")
+    if detail.get("preview"):
+        return f"{tool_name}:\n{detail['preview']}"
     return f"{tool_name}: {describe_tool_call(detail)}"
 
 
@@ -976,6 +982,8 @@ class ConfirmationManager:
                     "params": t.get("params", {}),
                     # Rendered command so a socket GUI can show what runs (#186).
                     "command": describe_tool_call(t),
+                    # An edit's diff (core/edit_proposal.py), already capped.
+                    **({"preview": t["preview"]} if t.get("preview") else {}),
                 }
                 for i, t in enumerate(tools_detail)
             ],

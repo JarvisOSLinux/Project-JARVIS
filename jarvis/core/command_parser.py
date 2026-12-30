@@ -37,6 +37,8 @@ VALID_ACTIONS = {
     # Root — native web access (runtime/web_access.py)
     "web_search",
     "web_fetch",
+    # Root — a file edit shown as a diff before it is written (core/edit_proposal.py)
+    "edit_file",
     # Root — per-server skill files (#202)
     "skill_write",
     # Root — read-only task/goal introspection (#191)
@@ -174,6 +176,8 @@ class TaskParser:
             return f", query='{result.get('query', '')[:60]}', top_n={result.get('top_n', 5)}"
         if action == "web_fetch":
             return f", url={result.get('url')}"
+        if action == "edit_file":
+            return f", path={result.get('path')}"
         if action == "skill_write":
             return (
                 f", server_id={result.get('server_id')}, "
@@ -285,6 +289,25 @@ def _parse_configure_server(response: Dict[str, Any]) -> Dict[str, Any]:
         "action": "configure_server",
         "server_id": str(server_id),
         "config": {str(k): str(v) for k, v in config.items()},
+        "goal_updates": response.get("goal_updates", []),
+    }
+
+
+@_parser("edit_file")
+def _parse_edit_file(response: Dict[str, Any]) -> Dict[str, Any]:
+    path = str(response.get("path") or "").strip()
+    if not path:
+        return {"error": "edit_file requires a 'path'", "raw": response}
+    if "new" not in response:
+        return {
+            "error": "edit_file requires 'new' (the file's new content)",
+            "raw": response,
+        }
+    return {
+        "action": "edit_file",
+        "path": path,
+        "old": str(response.get("old") or ""),
+        "new": str(response.get("new") or ""),
         "goal_updates": response.get("goal_updates", []),
     }
 

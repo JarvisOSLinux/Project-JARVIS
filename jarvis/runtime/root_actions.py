@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import json
+import os
 import secrets
 from contextvars import ContextVar
 from logging import Logger
+from pathlib import Path
 from typing import Any, Optional
 
 from ..config import Config
@@ -895,6 +897,70 @@ async def _handle_analyze_image(
     await feed_root_summary(app, logger, "VISION_RESULT", result, depth)
 
 
+async def _handle_edit_file(
+    app: Any,
+    logger: Logger,
+    parsed: dict,
+    depth: int,
+    max_chain_depth: int,
+) -> None:
+    """Show a file edit as a diff; write it only when the user approves."""
+    from ..core import edit_proposal
+
+    path = parsed["path"]
+    old = parsed["old"]
+    new = parsed["new"]
+    try:
+        target = edit_proposal.check(path, old, new)
+    except edit_proposal.EditError as e:
+        await feed_root_summary(app, logger, "EDIT_ERROR", str(e), depth)
+        return
+    refusal = edit_proposal.constraint_refusal(target)
+    if refusal:
+        await feed_root_summary(app, logger, "EDIT_ERROR", refusal, depth)
+        return
+    if old and os.path.isfile(target):
+        try:
+            current = Path(target).read_text(encoding="utf-8", errors="surrogateescape")
+        except OSError as e:
+            await feed_root_summary(
+                app, logger, "EDIT_ERROR", f"could not read {target}: {e}", depth
+            )
+            return
+        if current != old:
+            await feed_root_summary(
+                app,
+                logger,
+                "EDIT_ERROR",
+                f"{target} changed since it was read; read it again and propose "
+                "the edit from what is there now",
+                depth,
+            )
+            return
+
+    card = {
+        "tool_name": f"edit_file({os.path.basename(target)})",
+        "task": {"server": "jarvis", "tool": "edit_file", "params": {"path": target}},
+        "params": {"path": target},
+        "preview": edit_proposal.preview(target, old, new),
+    }
+    await app.confirmation.request_confirmation(
+        request_id=f"edit-{secrets.token_hex(4)}",
+        tasks=[card["task"]],
+        tools_needing_confirmation=[card],
+        approved_tasks=[],
+        denied_tools=[],
+        dispatch_context={"edit": {"target": target, "old": old, "new": new}},
+        session_id=(
+            getattr(app.goals, "current_goal_id", lambda: None)()
+            if hasattr(app.goals, "current_goal_id")
+            else None
+        ),
+        chat_session=getattr(app.sessions, "current_id", None),
+    )
+    emit_activity(app, f"Waiting for approval: edit {target}", kind="confirm")
+
+
 async def _handle_web_search(
     app: Any,
     logger: Logger,
@@ -1381,6 +1447,8 @@ async def act_on_root_response(
 
     if action == "analyze_image":
         await _handle_analyze_image(app, logger, parsed, depth, max_chain_depth)
+    elif action == "edit_file":
+        await _handle_edit_file(app, logger, parsed, depth, max_chain_depth)
     elif action == "web_search":
         await _handle_web_search(app, logger, parsed, depth, max_chain_depth)
     elif action == "web_fetch":

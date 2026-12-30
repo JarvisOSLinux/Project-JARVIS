@@ -79,7 +79,10 @@ class ConfirmModal(ModalScreen[bool]):
         self._tool_lines = [confirmation_line(d) for d in tools_detail]
 
     def compose(self) -> ComposeResult:
-        tools_text = "\n".join(f"  • {line}" for line in self._tool_lines)
+        from rich.markup import escape
+
+        # A diff carries [ ] < > and must not be read as Textual markup.
+        tools_text = "\n".join(f"  • {escape(line)}" for line in self._tool_lines)
         with Vertical(id="confirm-dialog"):
             yield Label("⚠  JARVIS — Confirmation Required", id="confirm-title")
             yield Static(
