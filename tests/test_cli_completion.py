@@ -2,6 +2,7 @@
 Tests for `jarvis completion bash|zsh` (both emit scripts that actually work).
 """
 
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -30,6 +31,8 @@ MAIN_COMMANDS = [
     "unconstrain",
     "completion",
 ]
+
+_ZSH = shutil.which("zsh")
 
 
 def _capture(monkeypatch, shell):
@@ -102,6 +105,7 @@ class TestZshCompletion:
         for cmd in MAIN_COMMANDS:
             assert f"'{cmd}:" in script
 
+    @pytest.mark.skipif(not _ZSH, reason="zsh not installed (CI runners often lack it)")
     def test_describe_and_subcommands_called(self, monkeypatch, tmp_path):
         """_describe at the command position, compadd per subcommand table.
 
