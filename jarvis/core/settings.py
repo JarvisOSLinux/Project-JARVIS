@@ -68,6 +68,14 @@ SETTINGS: Tuple[Setting, ...] = (
         hint="Linux. Off: root commands ask with polkit's dialog on this computer",
     ),
     Setting(
+        "HOOKS_ENABLED",
+        "Run my shell hooks",
+        "Safety",
+        "bool",
+        hint="Hooks live in hooks.json in JARVIS's data folder; they can only "
+        "refuse a call, never cause one",
+    ),
+    Setting(
         "PROGRESS_MESSAGES",
         "Progress messages while a task runs",
         "Chat",

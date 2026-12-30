@@ -12,6 +12,7 @@ from logging import Logger
 from typing import Any, AsyncIterator, Callable, Sequence
 
 from ..config import Config
+from ..core import user_hooks
 from ..core.secret_scrubber import redact_secrets, redaction_notice
 from ..core.voice_state import VoiceState
 from . import action_events, askpass, attachments, password_wait, stop, turns
@@ -353,6 +354,25 @@ def _note_signal(
     kind = str(signal.get("type") or "").upper()
     if kind in ("EXIT", "KILL") or exit_data is not None:
         finished.add(pid)
+        # A user's post_tool hook sees each task end. Fire-and-forget: a hook
+        # must never delay or fail the turn, and its output is the user's.
+        if kind in ("EXIT", "KILL", "TIMEOUT"):
+            # _note_signal is sync and is called without a loop in tests and in
+            # the one-shot paths; a missing hook must never break the signal.
+            try:
+                asyncio.create_task(
+                    user_hooks.note(
+                        "post_tool",
+                        {
+                            "pid": pid,
+                            "type": kind,
+                            "server": signal.get("server"),
+                            "tool": signal.get("tool"),
+                        },
+                    )
+                )
+            except RuntimeError:
+                pass
         askpass.task_ended(pid)
         newest.pop(pid, None)
         _reminders_shown(app).pop(pid, None)

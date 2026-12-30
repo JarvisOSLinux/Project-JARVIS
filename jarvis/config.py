@@ -267,6 +267,12 @@ class Config:
     #   any provider (privacy: API vision providers send images off-device)
     VISION_ENABLED = os.getenv("VISION_ENABLED", "true").lower() == "true"
 
+    # Native web access (runtime/web_access.py): DuckDuckGo's HTML page for
+    # search, and a bounded, address-checked GET for a page. Off leaves the
+    # MCP servers as the only route, which is what JARVIS had before.
+    WEB_SEARCH_ENABLED = os.getenv("WEB_SEARCH_ENABLED", "true").lower() == "true"
+    WEB_FETCH_ENABLED = os.getenv("WEB_FETCH_ENABLED", "true").lower() == "true"
+
     # Sudo Access Configuration
     # Note: This is a preference setting. Actual sudo access is managed by sudo_manager
     # This setting tracks whether sudo should be enabled (for installation/configuration purposes)
@@ -475,6 +481,11 @@ class Config:
     SUDO_PASSWORD_POPUP = (
         os.getenv("SUDO_PASSWORD_POPUP", "false").strip().lower() == "true"
     )
+
+    # A user's own shell hooks (core/user_hooks.py), read from
+    # $JARVIS_DATA_DIR/hooks.json at startup. They can only refuse an action,
+    # never cause one, so turning them off is always safe.
+    HOOKS_ENABLED = os.getenv("HOOKS_ENABLED", "true").strip().lower() == "true"
 
     # Logging Configuration
     LOG_LEVEL = os.getenv(

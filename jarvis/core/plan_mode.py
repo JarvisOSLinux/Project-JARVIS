@@ -27,6 +27,8 @@ READ_ONLY_ACTIONS = frozenset(
         "search_memory",
         "list_memory",
         "analyze_image",  # vision provider reads an image, changes nothing
+        "web_search",  # reads the web, changes nothing
+        "web_fetch",
         "plan",
     }
 )

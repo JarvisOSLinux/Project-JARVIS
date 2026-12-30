@@ -34,6 +34,9 @@ VALID_ACTIONS = {
     "list_memory",
     # Root — vision (delegates to a vision-capable provider in the pool)
     "analyze_image",
+    # Root — native web access (runtime/web_access.py)
+    "web_search",
+    "web_fetch",
     # Root — per-server skill files (#202)
     "skill_write",
     # Root — read-only task/goal introspection (#191)
@@ -167,6 +170,10 @@ class TaskParser:
             return f", query='{query}', top_k={result.get('top_k', 5)}, offset={offset}"
         if action == "analyze_image":
             return f", path={result.get('path')}"
+        if action == "web_search":
+            return f", query='{result.get('query', '')[:60]}', top_n={result.get('top_n', 5)}"
+        if action == "web_fetch":
+            return f", url={result.get('url')}"
         if action == "skill_write":
             return (
                 f", server_id={result.get('server_id')}, "
@@ -278,6 +285,35 @@ def _parse_configure_server(response: Dict[str, Any]) -> Dict[str, Any]:
         "action": "configure_server",
         "server_id": str(server_id),
         "config": {str(k): str(v) for k, v in config.items()},
+        "goal_updates": response.get("goal_updates", []),
+    }
+
+
+@_parser("web_search")
+def _parse_web_search(response: Dict[str, Any]) -> Dict[str, Any]:
+    query = str(response.get("query") or "").strip()
+    if not query:
+        return {"error": "web_search requires a 'query'", "raw": response}
+    try:
+        top_n = int(response.get("top_n", 5))
+    except (TypeError, ValueError):
+        top_n = 5
+    return {
+        "action": "web_search",
+        "query": query[:400],
+        "top_n": max(1, min(top_n, 10)),
+        "goal_updates": response.get("goal_updates", []),
+    }
+
+
+@_parser("web_fetch")
+def _parse_web_fetch(response: Dict[str, Any]) -> Dict[str, Any]:
+    url = str(response.get("url") or "").strip()
+    if not url:
+        return {"error": "web_fetch requires a 'url'", "raw": response}
+    return {
+        "action": "web_fetch",
+        "url": url,
         "goal_updates": response.get("goal_updates", []),
     }
 

@@ -895,6 +895,81 @@ async def _handle_analyze_image(
     await feed_root_summary(app, logger, "VISION_RESULT", result, depth)
 
 
+async def _handle_web_search(
+    app: Any,
+    logger: Logger,
+    parsed: dict,
+    depth: int,
+    max_chain_depth: int,
+) -> None:
+    from .daemon_thread import run_in_daemon_thread
+    from . import web_access
+
+    query = parsed["query"]
+    if not Config.WEB_SEARCH_ENABLED:
+        await feed_root_summary(
+            app,
+            logger,
+            "WEB_ERROR",
+            "native web search is off (WEB_SEARCH_ENABLED=false). Tell the user; "
+            "a search MCP server is the other route, and adding one is theirs to do",
+            depth,
+        )
+        return
+    emit_activity(app, f"Searching the web: {query[:60]}…", kind="dispatch")
+    try:
+        rows = await run_in_daemon_thread(web_access.search, query, parsed["top_n"])
+    except web_access.WebError as e:
+        await feed_root_summary(app, logger, "WEB_ERROR", str(e), depth)
+        return
+    except Exception as e:
+        logger.warning(f"JARVIS: web_search failed: {e}")
+        await feed_root_summary(app, logger, "WEB_ERROR", str(e), depth)
+        return
+    await feed_root_summary(
+        app, logger, "WEB_RESULT", web_access.format_results(query, rows), depth
+    )
+
+
+async def _handle_web_fetch(
+    app: Any,
+    logger: Logger,
+    parsed: dict,
+    depth: int,
+    max_chain_depth: int,
+) -> None:
+    from .daemon_thread import run_in_daemon_thread
+    from . import web_access
+
+    url = parsed["url"]
+    if not Config.WEB_FETCH_ENABLED:
+        await feed_root_summary(
+            app,
+            logger,
+            "WEB_ERROR",
+            "reading web pages is off (WEB_FETCH_ENABLED=false). Tell the user",
+            depth,
+        )
+        return
+    emit_activity(app, f"Reading {url[:60]}…", kind="dispatch")
+    try:
+        page = await run_in_daemon_thread(web_access.fetch, url)
+    except web_access.WebError as e:
+        await feed_root_summary(app, logger, "WEB_ERROR", str(e), depth)
+        return
+    except Exception as e:
+        logger.warning(f"JARVIS: web_fetch failed: {e}")
+        await feed_root_summary(app, logger, "WEB_ERROR", str(e), depth)
+        return
+    await feed_root_summary(
+        app,
+        logger,
+        "PAGE_TEXT",
+        web_access.fenced("PAGE_TEXT", page["text"], note=page["note"]),
+        depth,
+    )
+
+
 def _split_task_tails(tasks: list) -> tuple[list, list]:
     """Lift each running task's live-output tail out of the status rows (#212).
 
@@ -1069,6 +1144,8 @@ _LOOKS_ONLY = frozenset(
         "search_memory",
         "list_memory",
         "analyze_image",
+        "web_search",
+        "web_fetch",
     }
 )
 
@@ -1304,6 +1381,10 @@ async def act_on_root_response(
 
     if action == "analyze_image":
         await _handle_analyze_image(app, logger, parsed, depth, max_chain_depth)
+    elif action == "web_search":
+        await _handle_web_search(app, logger, parsed, depth, max_chain_depth)
+    elif action == "web_fetch":
+        await _handle_web_fetch(app, logger, parsed, depth, max_chain_depth)
         return
 
     if action == "status":

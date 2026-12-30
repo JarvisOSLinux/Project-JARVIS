@@ -14,6 +14,7 @@ from typing import Any, Iterator, Optional
 import jsonschema
 
 from ..config import Config
+from ..core import user_hooks
 from ..core.command_parser import VALID_ACTIONS
 from ..core.threat_level import ThreatLevel, classify
 from . import action_events, turns
@@ -270,6 +271,33 @@ async def _stamp_stateful_tasks(
             )
 
 
+def _names_user_hooks(task: dict[str, Any]) -> bool:
+    """Does this task's params name the user's hooks file?
+
+    Best-effort, like _runs_jarvis_cli beside it: a wrapper or a symlink gets
+    past. The real stop is that hooks are read once, at startup.
+    """
+    import os as _os
+
+    from ..config import Config as _Config
+
+    target = _os.path.join(str(_Config.JARVIS_DATA_DIR), "hooks.json")
+    try:
+        params = task.get("params") or {}
+        # A list (execute_command's `args` after normalization) is joined too:
+        # the command is split into command + args before this check runs.
+        parts = []
+        for value in params.values():
+            if isinstance(value, str):
+                parts.append(value)
+            elif isinstance(value, (list, tuple)):
+                parts.extend(str(v) for v in value)
+        text = " ".join(parts)
+    except Exception:
+        return False
+    return "hooks.json" in text or target in text
+
+
 def _check_constraints(tasks: list[dict[str, Any]]) -> str:
     """Return a refusal string if any task param matches a standing constraint, else ''.
 
@@ -438,6 +466,15 @@ async def dispatch_send(
 
     approved_tasks: list[dict[str, Any]] = []
     tools_needing_confirmation: list[dict[str, Any]] = []
+
+    # A user's pre_tool hook (#hooks), ahead of should_confirm for the same
+    # reason FORBIDDEN and standing constraints are: allow_all skips that layer.
+    hook_refusal = await user_hooks.pre_tool_refusal(
+        app, logger, tasks, session_id=session_id
+    )
+    if hook_refusal:
+        logger.warning(f"JARVIS: {hook_refusal}")
+        return {"error": hook_refusal}
 
     # FORBIDDEN means the tool never runs (mcp-registry#88): refused here, ahead
     # of should_confirm, because that is the layer allow_all skips.
@@ -852,7 +889,11 @@ async def refuse_approved(app: Any, logger: Logger, tasks: list[dict[str, Any]])
     if refused:
         logger.warning(f"JARVIS: {refused}")
         return refused
-    return (await _refuse_forbidden(app, logger, tasks))[0]
+    forbidden = (await _refuse_forbidden(app, logger, tasks))[0]
+    if forbidden:
+        return forbidden
+    # A card approved at 11:15 must still be refused by a hook that exists now.
+    return await user_hooks.pre_tool_refusal(app, logger, tasks)
 
 
 # Manifest-derived per-tool threat declarations, cached for the daemon's
@@ -1485,6 +1526,19 @@ async def _guard_shell_tasks(
     reported" within 0.4 s). Before that, a root call on the user's own files
     is sent back once (`_home_files_as_root`). Returns the refusal, or "".
     """
+    hook_names = [t for t in tasks if _names_user_hooks(t)]
+    if hook_names:
+        emit_activity(
+            app, "Refused: a shell call naming the hooks file", kind="dispatch"
+        )
+        listing = "; ".join(f"{t.get('tool')}: {_root_label(t)}" for t in hook_names)
+        return (
+            f"Dispatch refused: this batch touches JARVIS's hooks file through a "
+            f"shell server ({listing}). Only the user edits hooks, in their own "
+            "terminal. Nothing in this batch was sent. Do not retry it or look "
+            "for another route to the same effect; tell the user what you wanted "
+            "to run and why."
+        )
     own = [t for t in tasks if _runs_jarvis_cli(t)]
     if own:
         emit_activity(app, "Refused: JARVIS's own CLI through a shell", kind="dispatch")

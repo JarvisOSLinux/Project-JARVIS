@@ -103,9 +103,13 @@ const providerFormVision      = document.getElementById('provider-form-vision');
 const providerFormError       = document.getElementById('provider-form-error');
 const providerFormCancelBtn   = document.getElementById('provider-form-cancel-btn');
 const providerFormSaveBtn     = document.getElementById('provider-form-save-btn');
+const fetchModelsBtn          = document.getElementById('fetch-models-btn');
 
 let cachedProviders = [];
 let editingProviderName = null;
+// The Fetch Models reply is a broadcast; only the request that started it
+// should finish its form.
+let fetchModelsWaiting = false;
 
 const widgetList = document.getElementById('widget-list');
 
@@ -1213,12 +1217,12 @@ function showProviderHints() {
     const editing = cachedProviders.find((p) => p.name === editingProviderName);
     providerFormKey.placeholder = editing && hasKey(editing)
         ? 'A key is saved; type a new one to replace it (another host needs its own)'
+        : hints.key;
 }
 
 function fetchModelsFromProvider() {
     const url = providerFormUrl.value.trim();
     const ptype = providerFormType.value;
-    const modelInput = providerFormModel;
 
     if (!url) {
         return showProviderFormError('Enter a URL first.');
@@ -1227,58 +1231,39 @@ function fetchModelsFromProvider() {
         return showProviderFormError('URL must start with http:// or https://');
     }
 
-    // Show loading state
-    const originalPlaceholder = modelInput.placeholder;
-    modelInput.placeholder = 'Fetching models…';
-    modelInput.disabled = true;
+    // The daemon answers with model_list -> ipc-model-list; fetchModelsWaiting
+    // pairs that reply with this request (see the listener in main()).
+    fetchModelsWaiting = true;
+    providerFormModel.placeholder = 'Fetching models\u2026';
+    providerFormModel.disabled = true;
     fetchModelsBtn.disabled = true;
-    fetchModelsBtn.textContent = 'Fetching…';
+    fetchModelsBtn.textContent = 'Fetching\u2026';
 
-    fetch('/.well-known/models', {
-        method: 'POST',
-        headers: {
-            'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({ url, ptype, apiKey: providerFormKey.value.trim() }),
-    })
-        .then((response) => {
-            if (!response.ok) {
-                throw new Error('Failed to fetch models');
-            }
-            return response.json();
-        })
-        .then((data) => {
-            if (data.models && Array.isArray(data.models)) {
-                modelInput.list = undefined;
-                // Set the models list on the input
-                const datalist = document.createElement('datalist');
-                datalist.id = 'provider-models-list';
-                data.models.forEach((m) => {
-                    const option = document.createElement('option');
-                    option.value = m;
-                    datalist.appendChild(option);
-                });
-                // Remove existing list if any
-                const existing = document.getElementById('provider-models-list');
-                if (existing) existing.remove();
-                modelInput.parentNode.appendChild(datalist);
-                modelInput.list = 'provider-models-list';
-                modelInput.placeholder = originalPlaceholder || 'e.g. nvidia/nemotron-3.5-lightning-30b-a3b';
-            } else {
-                modelInput.placeholder = 'No models available';
-            }
-        })
-        .catch((err) => {
-            console.error('Failed to fetch models:', err);
-            modelInput.placeholder = 'Failed to fetch models';
-        })
-        .finally(() => {
-            modelInput.disabled = false;
-            fetchModelsBtn.disabled = false;
-            fetchModelsBtn.textContent = 'Fetch Models';
-        });
+    invoke('list_models', { url, apiKey: providerFormKey.value.trim() || null });
 }
-        : hints.key;
+
+function finishFetchModels(models) {
+    if (!fetchModelsWaiting) return;
+    fetchModelsWaiting = false;
+    providerFormModel.disabled = false;
+    fetchModelsBtn.disabled = false;
+    fetchModelsBtn.textContent = 'Fetch Models';
+
+    const list = document.getElementById('provider-models-list');
+    while (list.firstChild) list.removeChild(list.firstChild);
+    if (!Array.isArray(models) || !models.length) {
+        providerFormModel.placeholder = 'No models available';
+        return;
+    }
+    for (const m of models) {
+        const name = typeof m === 'string' ? m : (m && m.name);
+        if (!name) continue;
+        const option = document.createElement('option');
+        option.value = name;
+        list.appendChild(option);
+    }
+    providerFormModel.placeholder = PROVIDER_HINTS[providerFormType.value]?.model
+        || 'Pick a model';
 }
 
 function buildProviderItem(p, index) {
@@ -1425,18 +1410,6 @@ async function saveProviderForm() {
         return showProviderFormError('Model is required when adding a new provider.');
     }
 
-    let temperature = null;
-    const tempStr = providerFormTemperature.value.trim();
-    if (tempStr) {
-        temperature = Number(tempStr);
-        if (Number.isNaN(temperature) || temperature < 0 || temperature > 2) {
-            return showProviderFormError('Temperature must be a number between 0.0 and 2.0.');
-        }
-    }
-
-    const url = providerFormUrl.value.trim();
-    const name = providerFormName.value.trim();
-    const vision = providerFormVision.checked;
 
     if (editingProviderName) {
         const fields = { model, type: ptype, vision };
@@ -2495,6 +2468,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         else showChangeError(e.payload);
         pendingProvider = null;
     });
+    await listen('ipc-model-list', (e) => finishFetchModels((e.payload || {}).models));
     await listen('ipc-client-list', (e) => renderShutdownClientList(e.payload));
     await listen('ipc-password-request', (e) => onPasswordRequest(e.payload));
     await listen('ipc-password-done', (e) => onPasswordDone(e.payload));
