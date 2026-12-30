@@ -161,6 +161,21 @@ def handle_slash_command(app: Any, text: str) -> bool:
         session_reply(app, context_report(app))
         return True
 
+    if cmd == "/plan":
+        from ..core import plan_mode
+
+        on = arg.lower() not in ("off", "exit", "stop")
+        plan_mode.set_plan_mode(app, on)
+        session_reply(
+            app,
+            (
+                "Plan mode on — JARVIS reads and searches, and asks before it acts."
+                if on
+                else "Plan mode off — JARVIS acts again."
+            ),
+        )
+        return True
+
     # Unknown slash-command — let it through to the LLM so the user
     # can still type "/foo" as literal input if they insist.
     return False

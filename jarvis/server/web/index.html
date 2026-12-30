@@ -131,11 +131,16 @@
                     <option value="api">API (cloud, or a local server)</option>
                     <option value="llamacpp">Local model (llama.cpp)</option>
                     <option value="ollama-cloud">Ollama Cloud</option>
+                    <option value="freellmapi">FreeLLMAPI</option>
                     <option value="lmstudio">LM Studio</option>
                 </select>
 
                 <label class="settings-label" for="provider-form-model">Model</label>
-                <input id="provider-form-model" placeholder="e.g. nvidia/nemotron-3.5-lightning-30b-a3b">
+                <input id="provider-form-model" placeholder="Choose a type first" list="provider-models-list">
+
+                <button id="fetch-models-btn" class="settings-secondary-btn" style="margin-top: 8px; width: 100%;">Fetch Models</button>
+
+                <datalist id="provider-models-list"></datalist>
 
                 <label class="settings-label" for="provider-form-name">Name (optional)</label>
                 <input id="provider-form-name" placeholder="auto-generated if blank">

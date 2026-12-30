@@ -9,6 +9,7 @@ from logging import Logger
 from typing import Any, Optional
 
 from ..config import Config
+from ..core import plan_mode
 from ..core.setup_queue import (
     as_setting_value,
     missing_required,
@@ -1249,6 +1250,16 @@ async def act_on_root_response(
             f"JARVIS: '{action}' held: news for its request came in while it was "
             "written; the turn for that news decides again"
         )
+        return
+    if plan_mode.in_plan_mode(app) and action not in plan_mode.READ_ONLY_ACTIONS:
+        # Refused before the comment, before the goal updates, before any
+        # dispatch: in plan mode nothing below this line runs. The model is
+        # told why, and gets the turn back to answer with its plan instead.
+        logger.info(f"JARVIS: '{action}' not run: plan mode is on")
+        context = build_root_context(app, logger)
+        context += "\n" + plan_mode.refusal(action)
+        retry = await ask_llm(app, logger, context, tag="root-plan", mode="root")
+        await app._act_on_root_response(retry, depth + 1)
         return
     if not _say_comment(app, response, action):
         _say_before_long_step(app, action, parsed)

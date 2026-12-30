@@ -78,7 +78,7 @@ The runtime translates ROOT LLM JSON actions into side effects.
 | File | Role |
 |------|------|
 | `dispatch_flow.py` | Main event loop: dequeues events, calls ROOT LLM, routes actions |
-| `root_actions.py` | Handler for every ROOT action: respond, search_tools, dispatch, store, … |
+| `root_actions.py` | Handler for every ROOT action: respond, search_tools, dispatch, store, …; refuses anything that changes things while `core/plan_mode.py` is on |
 | `root_context.py` | Assembles the context object (goals, memories, search results, etc.) injected into each ROOT LLM call |
 | `root_handlers.py` | Thin glue between dispatch signals (INIT/EXIT/REMIND) and root_actions |
 | `io.py` | Async IPC server for `jarvis send` and output-broadcast clients (delegates socket creation to `platform`) |
@@ -87,7 +87,7 @@ The runtime translates ROOT LLM JSON actions into side effects.
 | `llm_bridge.py` | Wraps LLM provider pool, injects ROOT prompt, handles JSON extraction |
 | `sync_ask.py` | Synchronous `jarvis ask` — one-shot query without the full event loop |
 | `events.py` | Event dispatch + per-event task tracking (concurrent goals) |
-| `session_commands.py` | Daemon-side session slash-commands (`/new`, `/sessions`, `/switch`, `/rename`, `/delete`) |
+| `session_commands.py` | Daemon-side session slash-commands (`/new`, `/sessions`, `/switch`, `/rename`, `/delete`, `/plan`) |
 | `output_hooks.py` | Activity lines, transcript persistence |
 | `voice_activation_thread.py` | Wake-word/STT background thread |
 

@@ -126,6 +126,8 @@ class TestPolicy:
             ("/stop all", "stop_all"),
             ("/STOP   ALL", "stop_all"),
             ("/stop 7", "stop_task"),
+            ("/plan", "set_plan_mode"),
+            ("/PLAN off", "set_plan_mode"),
             ("/context", "message"),
             ("/whatever", "message"),
             ("hello /delete 5bd5", "message"),
@@ -136,7 +138,14 @@ class TestPolicy:
         assert wg.acts_as({"type": "message", "content": content}) == acts_as
 
     def test_a_guest_cannot_type_what_it_may_not_send(self):
-        for line in ("/delete 5bd5", "/rename 5bd5 x", "/stop all", "/stop 7", "/new"):
+        for line in (
+            "/delete 5bd5",
+            "/rename 5bd5 x",
+            "/stop all",
+            "/stop 7",
+            "/new",
+            "/plan off",
+        ):
             msg = {"type": "message", "content": line}
             assert not wg.sendable("guest", msg), line
             assert wg.sendable("owner", msg), line

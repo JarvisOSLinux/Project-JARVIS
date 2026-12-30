@@ -49,6 +49,8 @@ const JARVIS_COMMANDS = [
       description: 'Delete session by unique id prefix.' },
     { name: '/context', usage: '', where: 'daemon',
       description: 'Show what filled the last prompt, part by part, and how much room is left.' },
+    { name: '/plan', usage: '[off]', where: 'daemon',
+      description: 'Plan mode on: JARVIS reads, searches and tells you the plan, and acts only once you say go ahead. /plan off leaves it.' },
     { name: '/stop', usage: '[all|<n>]', where: 'daemon',
       description: "Stop this session's work; its running tasks keep running. /stop all ends them too, /stop <n> ends task n." },
 ];

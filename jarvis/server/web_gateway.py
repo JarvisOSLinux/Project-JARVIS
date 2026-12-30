@@ -123,6 +123,7 @@ _TRUSTED_SENDS = _GUEST_SENDS | {
     # Also kills the session's running tasks; stop_task kills one.
     "stop_all",
     "stop_task",
+    "set_plan_mode",
     # A file's bytes for a message (runtime/attachments.py); never a path.
     "upload_chunk",
     "upload_cancel",
@@ -243,6 +244,9 @@ _SLASH_SENDS = {
     "/switch": "switch_session",
     "/rename": "rename_session",
     "/delete": "delete_session",
+    # Not a change to a session, but /plan off widens what JARVIS may do, so it
+    # needs the role that manages the session (trusted and owner), not a guest's.
+    "/plan": "set_plan_mode",
 }
 
 

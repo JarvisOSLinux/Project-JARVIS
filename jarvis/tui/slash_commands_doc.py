@@ -39,6 +39,11 @@ SESSION_SLASH_HELP: tuple[tuple[str, str], ...] = (
         "Show what filled the last prompt, part by part, and how much room is left.",
     ),
     (
+        "/plan [off]",
+        "Plan mode on: JARVIS reads, searches and tells you the plan, and acts "
+        "only once you say go ahead. /plan off leaves it.",
+    ),
+    (
         "/stop [all|<n>]",
         # No code span: the help drew "`all` also" as "allalso".
         "Stop this session's work; its running tasks keep running. /stop all "

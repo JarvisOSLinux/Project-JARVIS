@@ -379,6 +379,11 @@ def build_root_context(
     `attached_files`, the files sent with `new_input`."""
     parts = [now_line()]
 
+    from ..core import plan_mode
+
+    if plan_mode.in_plan_mode(app):
+        parts.append(plan_mode.note())
+
     # Standing constraints — injected unconditionally (not gated on new_input) so
     # the LLM always knows why certain dispatches will be mechanically refused (#214).
     from ..core.constraint_store import active_constraints
