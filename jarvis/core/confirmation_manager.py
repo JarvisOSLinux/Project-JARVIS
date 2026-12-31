@@ -66,7 +66,7 @@ import tempfile
 import time
 from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 from ..config import Config
 from ..platform.ownership import keep_owner, make_dirs
@@ -191,6 +191,11 @@ class PendingConfirmation:
     # Set by resolve() when CONFIRMATION_TIMEOUT denied it: the seconds it
     # waited. Nobody refused it, and the block and the model must not say so.
     unanswered_after: Optional[float] = None
+    # Every call on the card is ELEVATED in smart mode, in a known chat, so
+    # the card offers "Allow for this chat" (#353).
+    allow_for_chat: bool = False
+    # Set by resolve() when the user chose it: the calls allowed, as titled.
+    allowed_for_chat: List[str] = field(default_factory=list)
 
 
 # ----------------------------------------------------------------------
@@ -269,6 +274,7 @@ def _summarize(p: PendingConfirmation) -> Dict[str, Any]:
         "created_at": p.created_at,
         "session_id": p.session_id,
         "chat_session": p.chat_session,
+        "allow_for_chat": p.allow_for_chat,
     }
 
 
@@ -412,6 +418,9 @@ class ConfirmationManager:
         self._history: List[Dict[str, Any]] = []
         # Called after every change; the TUI's confirmations panel follows it.
         self.on_change: Optional[Callable[[], None]] = None
+        # "Allow for this chat" (#353): chat -> {(server, tool)}. In memory
+        # only, so a restart forgets them, as it forgets the chat's turn.
+        self._chat_allowed: Dict[str, Set[Tuple[str, str]]] = {}
         self._restore()
 
     # ------------------------------------------------------------------
@@ -574,6 +583,62 @@ class ConfirmationManager:
         # of the params for dangerous payloads (a safe tool + a destructive arg).
         return classify(tool_name, tool_metadata, params) >= ThreatLevel.ELEVATED
 
+    # ------------------------------------------------------------------
+    # Allow for this chat (#353)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def may_allow_for_chat(chat_session: Optional[str], level: Any) -> bool:
+        """Whether a card for a call of this level may offer "Allow for this chat".
+
+        Only an ELEVATED call in smart mode: a DANGEROUS one (a shell command,
+        typing into a job, a delete) asks every time, and ask_all means asking
+        about every call, so it never offers it.
+        """
+        return (
+            bool(chat_session)
+            and Config.CONFIRMATION_MODE == "smart"
+            and level == ThreatLevel.ELEVATED
+        )
+
+    def allowed_for_chat(
+        self, chat_session: Optional[str], server: Any, tool: Any, level: Any
+    ) -> bool:
+        """Whether the user allowed this server's tool for the rest of the chat.
+
+        The call's own level is checked again: one with a destructive
+        argument is DANGEROUS and asks, whatever was allowed.
+        """
+        if not self.may_allow_for_chat(chat_session, level):
+            return False
+        return (str(server), str(tool)) in self._chat_allowed.get(chat_session, ())
+
+    def forget_chat(self, chat_session: Optional[str]) -> int:
+        """Drop what was allowed for this chat; how many were."""
+        return len(self._chat_allowed.pop(chat_session, ()) if chat_session else ())
+
+    def keep_only_chat(self, chat_session: Optional[str]) -> None:
+        """Leaving a chat ends what was allowed in it."""
+        for chat in [c for c in self._chat_allowed if c != chat_session]:
+            del self._chat_allowed[chat]
+
+    def chat_allowances(self, chat_session: Optional[str]) -> List[Tuple[str, str]]:
+        return sorted(self._chat_allowed.get(chat_session, ()))
+
+    def _allow(self, pending: PendingConfirmation) -> None:
+        allowed = self._chat_allowed.setdefault(pending.chat_session, set())
+        for detail in pending.confirm_details:
+            task = detail.get("task") or {}
+            allowed.add((str(task.get("server")), str(task.get("tool"))))
+            pending.allowed_for_chat.append(
+                f"{task.get('tool', '?')} ({str(task.get('server', '?')).rsplit('.', 1)[-1]})"
+            )
+        logger.info(
+            "Allowed for chat %s: %s",
+            pending.chat_session,
+            ", ".join(pending.allowed_for_chat),
+        )
+
     async def request_confirmation(
         self,
         request_id: str,
@@ -628,6 +693,8 @@ class ConfirmationManager:
             tool_names=tool_names,
             tool_lines=tool_lines,
             confirm_details=list(tools_needing_confirmation),
+            allow_for_chat=bool(tools_needing_confirmation)
+            and all(t.get("allow_for_chat") for t in tools_needing_confirmation),
         )
         self._pending[request_id] = pending
         # Persist before notifying: a crash between the two must leave the
@@ -758,6 +825,16 @@ class ConfirmationManager:
             pending.approved_tasks = list(pending.tasks)
             pending.denied_tools = []
             logger.info(f"Confirmation approved: id={req_id}")
+            if response.get("for_chat"):
+                if pending.allow_for_chat and pending.chat_session:
+                    self._allow(pending)
+                else:
+                    # A card that did not offer it (a dangerous call, ask_all):
+                    # this call runs, nothing later is allowed.
+                    logger.warning(
+                        f"Confirmation {req_id}: 'allow for this chat' refused; "
+                        "the card did not offer it, so only this call is approved"
+                    )
         else:
             # All tools that needed confirmation are denied.
             # approved_tasks stays as-is (tools that didn't need confirmation).
@@ -852,13 +929,14 @@ class ConfirmationManager:
             approved = False
 
         if self._inject_confirmation:
-            self._inject_confirmation(
-                {
-                    "type": "confirmation_response",
-                    "id": request_id,
-                    "approved": bool(approved),
-                }
-            )
+            response = {
+                "type": "confirmation_response",
+                "id": request_id,
+                "approved": bool(approved),
+            }
+            if approved == "chat":
+                response["for_chat"] = True
+            self._inject_confirmation(response)
 
     # -- Desktop (notify-send) -----------------------------------------
 
@@ -988,6 +1066,8 @@ class ConfirmationManager:
                 for i, t in enumerate(tools_detail)
             ],
             "timeout": timeout,
+            "allow_for_chat": bool(tools_detail)
+            and all(t.get("allow_for_chat") for t in tools_detail),
         }
         try:
             self._output_callback(message)

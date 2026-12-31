@@ -646,6 +646,13 @@ def _cmd_confirm() -> None:
         subcmd = sys.argv[2]
         if subcmd == "approve-all":
             request = {"type": "approve_all_confirmations"}
+        elif subcmd == "allow" and len(sys.argv) == 4:
+            # Approve, and allow the same tools for the rest of the chat (#353).
+            request = {
+                "type": "approve_confirmation",
+                "id": sys.argv[3],
+                "for_chat": True,
+            }
         elif subcmd in ("approve", "deny") and len(sys.argv) >= 4:
             confirmation_id = sys.argv[3]
             # Optional 4th arg: comma-separated indices for a per-task decision
@@ -736,12 +743,16 @@ def _print_confirmation_list(confirmations: list) -> None:
         print(header)
         for i, line in enumerate(c.get("tool_lines") or c.get("tool_names", [])):
             print(f"        [{i}] {line}")
+        if c.get("allow_for_chat"):
+            print(f'        (jarvis confirm allow {c["id"]} allows these for the chat)')
 
 
 def _describe_decision(decision: dict) -> str:
     """One-line rendering of a queued decision, e.g. ``approve items 0,2``."""
     kind = decision.get("type")
     if kind == "approve_confirmation":
+        if decision.get("for_chat"):
+            return "approve, and allow for this chat"
         return "approve"
     if kind == "deny_confirmation":
         return "deny"
@@ -811,6 +822,9 @@ def _show_confirm_usage() -> None:
     print("  jarvis confirm                        # List pending, by goal/session")
     print("  jarvis confirm approve <id>           # Approve the whole batch")
     print("  jarvis confirm approve <id> 0,2       # Approve only items 0 and 2")
+    print(
+        "  jarvis confirm allow <id>             # Approve, and allow it for this chat"
+    )
     print("  jarvis confirm deny <id>              # Deny the whole batch")
     print("  jarvis confirm approve-all            # Approve all pending")
     print("  (daemon off: decisions queue on disk and apply at its next start)")

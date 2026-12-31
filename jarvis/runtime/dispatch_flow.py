@@ -349,6 +349,28 @@ def _revoked_servers(app: Any, tasks: list[dict[str, Any]]) -> list[str]:
     return revoked
 
 
+class _Chat:
+    """The request's goal and the chat it was asked in, looked up when needed."""
+
+    def __init__(self, app: Any, session_id: Optional[str]) -> None:
+        self._app = app
+        self._session_id = session_id
+        self._looked = False
+        self._goal: Any = None
+
+    @property
+    def goal(self) -> Any:
+        if not self._looked:
+            self._looked = True
+            if self._session_id:
+                self._goal = self._app.goals.get_goal(self._session_id)
+        return self._goal
+
+    @property
+    def id(self) -> Optional[str]:
+        return getattr(self.goal, "chat_session", None)
+
+
 async def dispatch_send(
     app: Any,
     logger: Logger,
@@ -482,10 +504,31 @@ async def dispatch_send(
     if forbidden:
         return {"error": forbidden}
 
+    chat = _Chat(app, session_id)
     for task, tool_meta in zip(tasks, metas):
         tool_name = f"{task.get('server', '?')}.{task.get('tool', '?')}"
+        level = classify(task.get("tool"), tool_meta, task.get("params"))
+        # Only an elevated call can be allowed for the chat (#353), so the
+        # request's chat is looked up for nothing else.
+        elevated = level == ThreatLevel.ELEVATED
 
-        if app.confirmation.should_confirm(
+        if (
+            elevated
+            and app.confirmation.allowed_for_chat(
+                chat.id, task.get("server"), task.get("tool"), level
+            )
+            is True
+        ):
+            # The user chose "Allow for this chat" on a card for this tool
+            # (#353); every refusal above has already run.
+            logger.info(f"JARVIS: {tool_name} allowed for this chat; no card")
+            emit_activity(
+                app,
+                f"Allowed for this chat: {action_events.tool_title(task)}",
+                kind="dispatch",
+            )
+            approved_tasks.append(task)
+        elif app.confirmation.should_confirm(
             tool_meta, tool_name=task.get("tool"), params=task.get("params")
         ):
             notification_silent = tool_meta.get(
@@ -498,6 +541,8 @@ async def dispatch_send(
                     "task": task,
                     "params": task.get("params", {}),
                     "notification_silent": notification_silent,
+                    "allow_for_chat": elevated
+                    and app.confirmation.may_allow_for_chat(chat.id, level) is True,
                 }
             )
         else:
@@ -517,7 +562,7 @@ async def dispatch_send(
         "notification_silent",
         Config.NOTIFICATION_SILENT,
     )
-    goal = app.goals.get_goal(session_id) if session_id else None
+    goal = chat.goal
     await app.confirmation.request_confirmation(
         request_id=request_id,
         tasks=tasks,

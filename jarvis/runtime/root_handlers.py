@@ -1071,6 +1071,9 @@ def _confirm_outcome(pending: Any) -> tuple[str, str]:
         return "unanswered", f"No answer within {waited} s: {denied}"
     if pending.denied_tools and not asked_approved:
         return "denied", ""
+    allowed = getattr(pending, "allowed_for_chat", None)
+    if allowed:
+        return "approved", f"Allowed for the rest of this chat: {', '.join(allowed)}"
     return "approved", f"Denied: {denied}" if pending.denied_tools else ""
 
 

@@ -94,7 +94,7 @@ Activity, action and user-message events are pushed to the clients that subscrib
 | `type` | Fields | Reply |
 |---|---|---|
 | `list_confirmations` | | `confirmation_list` |
-| `approve_confirmation` | `id` | `ack` "Approved <id>" |
+| `approve_confirmation` | `id`; `for_chat: true` to also allow these calls for the rest of the chat, on a card that offers it (`allow_for_chat`) | `ack` "Approved <id>", or "… and allowed it for this chat" |
 | `deny_confirmation` | `id` | `ack` "Denied <id>" |
 | `partial_approve_confirmation` | `id`, `approved_indices` (indices into the request's `details`) | `ack` "Resolved <id> (n approved)" |
 | `approve_all_confirmations` | `ids` (optional: the ones the client shows) | `ack` "Approved n confirmation(s)": with `ids`, those still pending; without, every pending one |
@@ -345,15 +345,26 @@ The `/status` health check, as data.
  "tools": ["com.github.x.jarvis-shell-mcp.execute_command"],
  "details": [{"index": 0, "tool": "com.github.x.jarvis-shell-mcp.execute_command",
               "params": {"command": "rm", "args": ["-r", "/tmp/x"]}, "command": "rm -r /tmp/x"}],
- "timeout": 0}
+ "timeout": 0, "allow_for_chat": false}
 {"type": "confirmation_list", "confirmations": [
   {"id": "b7c3fdb5", "tool_names": ["…"], "tool_lines": ["…"], "created_at": 1792732504.0,
-   "session_id": "a1b2c3d4", "chat_session": "110d5048-…", "goal_description": "clean up /tmp"}]}
+   "session_id": "a1b2c3d4", "chat_session": "110d5048-…", "goal_description": "clean up /tmp",
+   "allow_for_chat": false}]}
 ```
 
 `timeout: 0` means the request waits until someone answers it. In
 `confirmation_list`, `session_id` is the request (goal) the confirmation
 belongs to and `chat_session` the chat it was asked in (`null` when unknown).
+
+`allow_for_chat: true` (#353) means every call on the card is ELEVATED, in
+`smart` mode, in a known chat: a client may offer "Allow for this chat", sent
+as `approve_confirmation {id, for_chat: true}`. It approves the card and lets
+later calls of the same server and tool in that chat run without a card, while
+each call is still ELEVATED (one with a destructive argument rates DANGEROUS
+and asks). It lasts until the user leaves or deletes the chat, `/stop`s it, or
+JARVIS restarts. A DANGEROUS call never offers it, and `ask_all` never does,
+since it means asking about every call; `for_chat` on such a card approves
+that call alone.
 
 ### Sessions
 

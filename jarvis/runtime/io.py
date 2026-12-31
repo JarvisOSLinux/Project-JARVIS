@@ -187,13 +187,18 @@ def apply_confirmation_decision(app: Any, msg: dict) -> str | None:
     msg_type = msg.get("type")
 
     if msg_type == "approve_confirmation":
-        app.events.inject_confirmation_response(
-            {
-                "type": "confirmation_response",
-                "id": msg.get("id", ""),
-                "approved": True,
-            }
-        )
+        response = {
+            "type": "confirmation_response",
+            "id": msg.get("id", ""),
+            "approved": True,
+        }
+        # "Allow for this chat" (#353); the manager grants it only where the
+        # card offered it.
+        if msg.get("for_chat") is True:
+            response["for_chat"] = True
+        app.events.inject_confirmation_response(response)
+        if response.get("for_chat"):
+            return f"Approved {msg.get('id', '')} and allowed it for this chat"
         return f"Approved {msg.get('id', '')}"
 
     if msg_type == "deny_confirmation":

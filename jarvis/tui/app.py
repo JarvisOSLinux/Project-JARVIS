@@ -648,7 +648,7 @@ class JarvisTUI(App):
 
         self.push_screen(ConfigModal(initial_tab=tab), _on_config)
 
-    async def _tui_confirm(self, request_id: str, tools_detail: list) -> bool:
+    async def _tui_confirm(self, request_id: str, tools_detail: list) -> object:
         return await self.push_screen_wait(ConfirmModal(request_id, tools_detail))
 
     # ------------------------------------------------------------------

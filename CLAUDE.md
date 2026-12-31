@@ -94,7 +94,7 @@ there is no override. `allow_all` still bypasses every other tier.
 The `ConfirmationManager` (core) is interface-agnostic. It routes confirmation
 requests to the best available channel:
 
-1. **TUI modal** — `ConfirmModal` in Textual (Y/N inline)
+1. **TUI modal** — `ConfirmModal` in Textual (Y/N inline; A allows an elevated card's calls for the rest of the chat, #353)
 2. **Desktop notification** — `notify-send` with Allow/Deny actions
 3. **Socket** — JSON over output socket for external clients
 4. **CLI prompt** — stdin `[y/N]` fallback
@@ -340,6 +340,8 @@ make check                  # Format + lint + typecheck + tests
 ---
 
 ## Changelog — corrected claims
+
+*2026-12-30:* "Allow for this chat" on an elevated card (#353; Yakup's ruling, 2026-12-28, after the 31 cards of the 2026-11-20 calendar session). A card whose calls are all ELEVATED, in `smart` mode, in a known chat, carries `allow_for_chat: true` (`PendingConfirmation.allow_for_chat`, in `confirmation_request` and each `confirmation_list` entry); approving it with `for_chat` (`approve_confirmation {id, for_chat: true}`, the TUI modal's A, the confirmations panel's a, `jarvis confirm allow <id>`) approves it and records each call's server and tool for that chat (`ConfirmationManager._chat_allowed`, in memory only). In `dispatch_send`, after the hooks, FORBIDDEN, constraints and every refusal guard, a call whose level is still ELEVATED and whose server and tool the chat allowed is sent without a card (`allowed_for_chat`); one with a destructive argument rates DANGEROUS and asks. A DANGEROUS card never offers it, nor does `ask_all` (it means asking about every call), nor a request with no chat; `for_chat` on such a card approves that call alone, logged. The allowances end when the chat is left (`SessionManager.switch_listeners` → `keep_only_chat`), deleted (`delete_listeners` → `forget_chat`), `/stop`ped, or JARVIS restarts. The card's block ends "Allowed for the rest of this chat: get-calendar-view (microsoft-365)", and an allowed call says so on the activity line. Tests: `tests/test_allow_for_chat.py`; against main 13 of its 18 fail, the other 5 check what still asks. The stand-in confirmations in `test_stateful_stamp.py` and `test_registry_updates.py` gained the two methods the gate asks.
 
 *2026-12-26:* the line before an install or update names the server as it names itself (Yakup's round 1 after #377 and #378). "Installing wikipedia." took the end of the id; the server calls itself Wikipedia. `root_actions._server_name` takes an installed server's manifest `title`, else its `name`, else the name the search step gave it (`_remember_names`: the registry entry's `name`, as dmcp's index holds it), else the end of the id as before. Its authors wrote the name and JARVIS says it in its own words, so one over 40 characters, of more than one line, or with no letter or digit (dmcp's index says "?" for an entry with none) is not taken. Only that line changes; block titles keep the end of the id. Tests: `TestTheLineNamesTheServerAsItNamesItself` in `tests/test_long_steps.py`; against main 3 of its 5 fail (the other two check that another server's name and a name that is not one are not said), and without the letter-or-digit check the "?" case fails.
 
