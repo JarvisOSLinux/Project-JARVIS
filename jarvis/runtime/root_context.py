@@ -329,7 +329,8 @@ def _installed_block(manifests: Dict[str, Dict[str, Any]]) -> str:
     ids = sorted(manifests)
     lines = [
         "INSTALLED_SERVERS (on this computer already; when one fits, read its "
-        "tools with get_server_docs before searching for or installing another):"
+        "tools with get_server_docs and use it, rather than installing another "
+        "or searching the web, unless the user asked for something else):"
     ]
     lines += [f"  {sid}: {_summary(manifests[sid])}" for sid in ids[:INSTALLED_SHOWN]]
     if len(ids) > INSTALLED_SHOWN:
@@ -521,7 +522,8 @@ def format_search_results(
         " Use get_server_docs to inspect an [INSTALLED] server,"
         " or install_server to add an [available] one."
         " Prefer an [INSTALLED] server that can do it; install another only"
-        " when none of them can, and ask the user first if they removed it."
+        " when none of them can or the user asked for that one, and ask the"
+        " user first if they removed it."
     )
     return "\n".join(lines)
 
