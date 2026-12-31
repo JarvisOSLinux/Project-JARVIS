@@ -341,6 +341,39 @@ def tools_started(app: Any, pids: list, tasks: list) -> None:
         )
 
 
+# A terminal's escape sequences: CSI (colours, cursor moves), OSC (titles,
+# links) and the two-byte ones.
+_ESCAPES = re.compile(
+    r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])"
+)
+# A choice in brackets at the end of a line: [Y/n], [y/N], [Yes/No], (yes/no).
+_CHOICES = re.compile(r"(\[[A-Za-z]+(?:/[A-Za-z]+)+\]|\((?:yes/no|y/n)\))$", re.I)
+
+
+def last_line(output: Any, limit: int = 200) -> str:
+    """The last line a task printed, as its terminal shows it.
+
+    Escape sequences go, a line a progress bar redrew with a carriage return
+    keeps its last state (``splitlines`` splits there), and spaces collapse.
+    """
+    for raw in reversed(str(output or "").splitlines()):
+        line = " ".join(_ESCAPES.sub("", raw).split())
+        if line:
+            return line if len(line) <= limit else line[: limit - 1].rstrip() + "…"
+    return ""
+
+
+def looks_like_a_question(line: Any) -> bool:
+    """Whether a task's last line reads as a prompt that waits for an answer.
+
+    A choice in brackets ("[Y/n]"), a question mark, or a colon at the end
+    (a password, a number to pick). Read only when the task has gone quiet,
+    so a line of a log that happens to end in a colon costs one sentence.
+    """
+    line = str(line or "").rstrip()
+    return bool(line) and (bool(_CHOICES.search(line)) or line.endswith(("?", ":")))
+
+
 def signal_output(signal: Dict[str, Any]) -> tuple:
     """(status code or None, readable text) from a dispatch signal's body.
 
