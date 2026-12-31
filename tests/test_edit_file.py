@@ -194,7 +194,7 @@ class TestHandler:
 
         app.confirmation.request_confirmation.assert_not_awaited()
         assert app.fed[0][0] == "EDIT_ERROR"
-        assert "changed since" in app.fed[0][1]
+        assert "is not in" in app.fed[0][1]
 
     def test_a_relative_path_is_told_and_no_card(self, app):
         _run(app, {"action": "edit_file", "path": "rel.txt", "old": "", "new": "x"})
@@ -225,13 +225,15 @@ class TestHandler:
 
 
 class TestResume:
-    def _pending(self, target, old, new, denied=None):
+    def _pending(self, target, before, after, denied=None):
         from jarvis.core.confirmation_manager import PendingConfirmation
 
         p = PendingConfirmation(
             request_id="edit-abc",
             tasks=[{"server": "jarvis", "tool": "edit_file"}],
-            dispatch_context={"edit": {"target": target, "old": old, "new": new}},
+            dispatch_context={
+                "edit": {"target": target, "before": before, "after": after}
+            },
             approved_tasks=[{"server": "jarvis", "tool": "edit_file"}],
             denied_tools=denied or [],
             confirm_details=[{"tool_name": "edit_file", "preview": "d"}],
@@ -274,7 +276,7 @@ class TestResume:
                 app,
                 _LOG,
                 self._pending(str(target), "one\n", "two\n"),
-                {"target": str(target), "old": "one\n", "new": "two\n"},
+                {"target": str(target), "before": "one\n", "after": "two\n"},
             )
         )
 
@@ -322,8 +324,229 @@ class TestResume:
                 app,
                 _LOG,
                 pending,
-                {"target": str(target), "old": "one\n", "new": "two\n"},
+                {"target": str(target), "before": "one\n", "after": "two\n"},
             )
         )
 
         assert target.read_text() == "one\n"
+
+
+# --- `old` is a snippet, and the card is filed under its request ------------
+
+
+def _edit(app, target, old, new, **extra):
+    _run(
+        app,
+        {"action": "edit_file", "path": str(target), "old": old, "new": new, **extra},
+    )
+    awaited = app.confirmation.request_confirmation.await_args
+    return awaited.kwargs if awaited else None
+
+
+class TestOldIsASnippet:
+    """`old` was the whole file byte for byte (2026-12-30): a copy that lost a
+    trailing newline was refused as "changed since it was read"."""
+
+    def test_the_snippet_is_replaced_and_the_card_shows_the_whole_file(
+        self, app, tmp_path
+    ):
+        target = tmp_path / "f.py"
+        target.write_text("import os\nx = 1\nprint(x)\n")
+
+        card = _edit(app, target, "x = 1", "x = 2")
+
+        edit = card["dispatch_context"]["edit"]
+        assert edit["before"] == "import os\nx = 1\nprint(x)\n"
+        assert edit["after"] == "import os\nx = 2\nprint(x)\n"
+        preview = card["tools_needing_confirmation"][0]["preview"]
+        assert "-x = 1" in preview and "+x = 2" in preview
+        assert " import os" in preview
+
+    def test_a_snippet_found_twice_is_refused_with_the_count(self, app, tmp_path):
+        target = tmp_path / "f.txt"
+        target.write_text("a\nb\na\n")
+
+        assert _edit(app, target, "a", "c") is None
+        assert app.fed[0][0] == "EDIT_ERROR"
+        assert "occurs 2 times" in app.fed[0][1]
+
+    def test_a_snippet_not_in_the_file_is_refused_as_such(self, app, tmp_path):
+        target = tmp_path / "f.txt"
+        target.write_text("a\n")
+
+        assert _edit(app, target, "zzz", "c") is None
+        assert "is not in" in app.fed[0][1]
+        assert "changed since" not in app.fed[0][1]
+
+    def test_no_old_on_a_file_that_exists_is_refused(self, app, tmp_path):
+        target = tmp_path / "f.txt"
+        target.write_text("keep me\n")
+
+        assert _edit(app, target, "", "overwrite\n") is None
+        assert "already exists" in app.fed[0][1]
+        assert target.read_text() == "keep me\n"
+
+    def test_no_old_makes_a_new_file(self, app, tmp_path):
+        target = tmp_path / "new.txt"
+
+        card = _edit(app, target, "", "hello\n")
+
+        edit = card["dispatch_context"]["edit"]
+        assert edit["before"] is None and edit["after"] == "hello\n"
+        edit_proposal.apply(edit["target"], edit["before"], edit["after"])
+        assert target.read_text() == "hello\n"
+
+    def test_an_edit_that_changes_nothing_is_refused(self, app, tmp_path):
+        target = tmp_path / "f.txt"
+        target.write_text("same\n")
+
+        assert _edit(app, target, "same", "same") is None
+        assert "changes nothing" in app.fed[0][1]
+
+    def test_a_late_approval_does_not_apply_to_a_changed_file(self, tmp_path):
+        target = tmp_path / "f.txt"
+        target.write_text("x = 1\ny = 1\n")
+        before, after = edit_proposal.propose(str(target), "x = 1", "x = 2")
+        # The snippet is still there once, but the file is not the one shown.
+        target.write_text("x = 1\ny = 9\n")
+
+        with pytest.raises(edit_proposal.EditError, match="changed since"):
+            edit_proposal.apply(str(target), before, after)
+        assert target.read_text() == "x = 1\ny = 9\n"
+
+    def test_a_new_file_made_meanwhile_is_not_overwritten(self, tmp_path):
+        target = tmp_path / "new.txt"
+        before, after = edit_proposal.propose(str(target), "", "mine\n")
+        target.write_text("someone else's\n")
+
+        with pytest.raises(edit_proposal.EditError, match="was created since"):
+            edit_proposal.apply(str(target), before, after)
+        assert target.read_text() == "someone else's\n"
+
+
+class TestTheCardIsFiledUnderItsRequest:
+    """It went out with session_id None: `app.goals.current_goal_id` does not exist."""
+
+    def _goal(self, app):
+        from types import SimpleNamespace
+
+        goal = SimpleNamespace(id="g1", chat_session="s9")
+        app.goals.get_active_goals = lambda: [goal]
+        return goal
+
+    def _card(self, app, tmp_path, **extra):
+        target = tmp_path / "f.txt"
+        target.write_text("one\n")
+        return _edit(app, target, "one", "two", **extra)
+
+    def test_the_card_names_the_turns_request_and_its_chat(self, app, tmp_path):
+        self._goal(app)
+        card = self._card(app, tmp_path)
+        assert card["session_id"] == "g1"
+        assert card["chat_session"] == "s9"
+
+    def test_it_follows_the_users_pop_up_and_timeout_settings(
+        self, app, tmp_path, monkeypatch
+    ):
+        # The Config root_actions reads: another test reloads jarvis.config.
+        monkeypatch.setattr(root_actions.Config, "NOTIFICATION_SILENT", True)
+        monkeypatch.setattr(root_actions.Config, "CONFIRMATION_TIMEOUT", 45)
+        self._goal(app)
+        card = self._card(app, tmp_path)
+        assert card["notification_silent"] is True
+        assert card["timeout"] == 45
+
+    def test_a_reply_that_edits_does_not_end_its_request(
+        self, app, tmp_path, monkeypatch
+    ):
+        self._goal(app)
+        applied = []
+        monkeypatch.setattr(
+            root_actions, "apply_goal_updates", lambda a, u, **k: applied.append(u)
+        )
+        self._card(
+            app,
+            tmp_path,
+            goal_updates=[{"id": "g1", "status": "completed", "output": "done"}],
+        )
+        assert applied == [[]]
+
+    def _real_card(self, tmp_path, monkeypatch):
+        """The card the handler files, in a real (silent) ConfirmationManager."""
+        from types import SimpleNamespace
+
+        monkeypatch.setattr(root_actions.Config, "NOTIFICATION_SILENT", True)
+        goal = SimpleNamespace(id="g1", chat_session="s9")
+        app = SimpleNamespace(
+            task_parser=TaskParser(),
+            plan_mode=False,
+            confirmation=ConfirmationManager(),
+            goals=SimpleNamespace(get_active_goals=lambda: [goal]),
+            sessions=SimpleNamespace(current_id="s9"),
+            output_manager=MagicMock(),
+            _act_on_root_response=AsyncMock(),
+        )
+        target = tmp_path / "f.txt"
+        target.write_text("one\n")
+        _run(
+            app,
+            {"action": "edit_file", "path": str(target), "old": "one", "new": "two"},
+        )
+        return app
+
+    def test_the_requests_end_closes_it(self, tmp_path, monkeypatch):
+        from jarvis.runtime import turns
+
+        app = self._real_card(tmp_path, monkeypatch)
+        assert len(app.confirmation.list_pending()) == 1
+        assert turns.close_cards(app, ["g1"], "stopped", "ended") == 1
+        assert app.confirmation.list_pending() == []
+
+    def test_goals_shows_its_request_waiting_on_it(self, tmp_path, monkeypatch):
+        from jarvis.runtime import root_context
+
+        app = self._real_card(tmp_path, monkeypatch)
+        goals = root_context._with_cards(app, [{"id": "g1"}, {"id": "g2"}])
+        assert any("edit_file" in line for line in goals[0]["awaiting_approval"])
+        assert "awaiting_approval" not in goals[1]
+
+    def test_the_card_has_a_block_its_decision_closes(self, tmp_path, monkeypatch):
+        app = self._real_card(tmp_path, monkeypatch)
+        (pending,) = app.confirmation.list_pending()
+        assert f"confirm:{pending['id']}" in app._open_actions
+
+    def test_the_turn_after_the_decision_is_kept_to_the_request(
+        self, tmp_path, monkeypatch
+    ):
+        from jarvis.runtime import root_handlers, turns
+
+        app = self._real_card(tmp_path, monkeypatch)
+        (listed,) = app.confirmation.list_pending()
+        pending = app.confirmation.resolve({"id": listed["id"], "approved": True})
+        kept = []
+
+        class _Turn:
+            async def __aenter__(self):
+                return None
+
+            async def __aexit__(self, *a):
+                return False
+
+        def turn(_app, goal_id, kept_flag=False, **k):
+            kept.append((goal_id, k.get("kept", kept_flag)))
+            return _Turn()
+
+        monkeypatch.setattr(turns, "turn", turn)
+        monkeypatch.setattr(root_handlers.stop, "claim_turn", lambda *a: None)
+        monkeypatch.setattr(root_handlers, "emit_activity", lambda *a, **k: None)
+        monkeypatch.setattr(root_handlers, "build_root_context", lambda a, log: "CTX")
+        monkeypatch.setattr(
+            root_handlers,
+            "ask_llm",
+            AsyncMock(return_value={"action": "respond", "output": "done"}),
+        )
+        app.llm = object()
+        asyncio.run(root_handlers._resume_after_confirmation(app, _LOG, pending))
+
+        assert (tmp_path / "f.txt").read_text() == "two\n"
+        assert kept == [("g1", True)]

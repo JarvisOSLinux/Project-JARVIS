@@ -1147,44 +1147,46 @@ async def _handle_edit_file(
     if refusal:
         await feed_root_summary(app, logger, "EDIT_ERROR", refusal, depth)
         return
-    if old and os.path.isfile(target):
-        try:
-            current = Path(target).read_text(encoding="utf-8", errors="surrogateescape")
-        except OSError as e:
-            await feed_root_summary(
-                app, logger, "EDIT_ERROR", f"could not read {target}: {e}", depth
-            )
-            return
-        if current != old:
-            await feed_root_summary(
-                app,
-                logger,
-                "EDIT_ERROR",
-                f"{target} changed since it was read; read it again and propose "
-                "the edit from what is there now",
-                depth,
-            )
-            return
+    try:
+        before, after = edit_proposal.propose(target, old, new)
+    except edit_proposal.EditError as e:
+        await feed_root_summary(app, logger, "EDIT_ERROR", str(e), depth)
+        return
 
+    name = os.path.basename(target)
     card = {
-        "tool_name": f"edit_file({os.path.basename(target)})",
+        "tool_name": f"edit_file({name})",
         "task": {"server": "jarvis", "tool": "edit_file", "params": {"path": target}},
         "params": {"path": target},
-        "preview": edit_proposal.preview(target, old, new),
+        "preview": edit_proposal.preview(target, before or "", after),
     }
+    # Filed under the request this turn works for, as dispatch's cards are:
+    # the request's end closes it, GOALS shows it waiting, and the turn after
+    # the user decides is kept to that request.
+    goal = turns.working_for(app)
+    request_id = f"edit-{secrets.token_hex(4)}"
     await app.confirmation.request_confirmation(
-        request_id=f"edit-{secrets.token_hex(4)}",
+        request_id=request_id,
         tasks=[card["task"]],
         tools_needing_confirmation=[card],
         approved_tasks=[],
         denied_tools=[],
-        dispatch_context={"edit": {"target": target, "old": old, "new": new}},
-        session_id=(
-            getattr(app.goals, "current_goal_id", lambda: None)()
-            if hasattr(app.goals, "current_goal_id")
-            else None
+        dispatch_context={"edit": {"target": target, "before": before, "after": after}},
+        # As every other card: the user's no-pop-up setting and timeout.
+        notification_silent=Config.NOTIFICATION_SILENT,
+        timeout=Config.CONFIRMATION_TIMEOUT,
+        session_id=goal.id if goal is not None else None,
+        chat_session=(
+            getattr(goal, "chat_session", None)
+            or getattr(app.sessions, "current_id", None)
         ),
-        chat_session=getattr(app.sessions, "current_id", None),
+    )
+    action_events.start(
+        app,
+        "confirm",
+        f"Confirm edit_file ({name})",
+        target,
+        action_id=f"confirm:{request_id}",
     )
     emit_activity(app, f"Waiting for approval: edit {target}", kind="confirm")
 
@@ -1211,15 +1213,22 @@ async def _handle_web_search(
         )
         return
     emit_activity(app, f"Searching the web: {query[:60]}…", kind="dispatch")
+    # A block like a tool run's, kept with the chat, so the user sees what was
+    # searched and a later turn finds it in ACTIONS_IN_THIS_CHAT; the result
+    # reaches the model fenced, never a stored reply (#165).
+    block = action_events.start(app, "web", f"Web search: {query[:80]}", query)
     try:
         rows = await run_in_daemon_thread(web_access.search, query, parsed["top_n"])
     except web_access.WebError as e:
+        action_events.end(app, block, "failed", str(e))
         await feed_root_summary(app, logger, "WEB_ERROR", str(e), depth)
         return
     except Exception as e:
         logger.warning(f"JARVIS: web_search failed: {e}")
+        action_events.end(app, block, "failed", str(e))
         await feed_root_summary(app, logger, "WEB_ERROR", str(e), depth)
         return
+    action_events.end(app, block, "ok", web_access.listing(rows))
     await feed_root_summary(
         app, logger, "WEB_RESULT", web_access.format_results(query, rows), depth
     )
@@ -1246,15 +1255,19 @@ async def _handle_web_fetch(
         )
         return
     emit_activity(app, f"Reading {url[:60]}…", kind="dispatch")
+    block = action_events.start(app, "web", f"Read {url[:80]}", url)
     try:
         page = await run_in_daemon_thread(web_access.fetch, url)
     except web_access.WebError as e:
+        action_events.end(app, block, "failed", str(e))
         await feed_root_summary(app, logger, "WEB_ERROR", str(e), depth)
         return
     except Exception as e:
         logger.warning(f"JARVIS: web_fetch failed: {e}")
+        action_events.end(app, block, "failed", str(e))
         await feed_root_summary(app, logger, "WEB_ERROR", str(e), depth)
         return
+    action_events.end(app, block, "ok", page["text"])
     await feed_root_summary(
         app,
         logger,
@@ -1644,7 +1657,7 @@ async def act_on_root_response(
     # For respond, defer goal_updates until we confirm the output is non-empty.
     # Applying them on an empty respond dismisses goals before the user sees anything,
     # leaving subsequent retries with no context.
-    if action == "dispatch":
+    if action in ("dispatch", "edit_file"):
         apply_goal_updates(app, open_while_sending(app, parsed.get("goal_updates")))
     elif action != "respond":
         apply_goal_updates(app, parsed.get("goal_updates", []))
