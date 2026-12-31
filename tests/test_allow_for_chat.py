@@ -294,6 +294,7 @@ class TestTheWaysToChooseIt:
         ]
 
     def test_the_modal_offers_the_key_only_when_the_card_does(self):
+        pytest.importorskip("textual")
         from jarvis.tui.confirm_modal import ConfirmModal
 
         offered = ConfirmModal("c1", [{"tool_name": "x", "allow_for_chat": True}])
