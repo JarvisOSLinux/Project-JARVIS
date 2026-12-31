@@ -95,6 +95,8 @@ CLOSE_REFUSED = 4003
 CLOSE_IDLE = 4008
 CLOSE_UNSAFE = 4009
 CLOSE_UPSTREAM = 4010
+# How long the daemon has to answer a new session's settings request.
+HANDSHAKE_SECONDS = 5.0
 
 _GUEST_SENDS = frozenset(
     {
@@ -732,7 +734,13 @@ class Gateway:
 
         try:
             reader, writer = await open_upstream(self.gui_socket)
-        except (OSError, ValueError):
+        except (OSError, ValueError) as e:
+            # Logged: a page turned away here (JARVIS restarting) said nothing
+            # anywhere, and before jarvis-app#44 never asked again (2026-12-30).
+            logger.warning(
+                f"web: {login} turned away: JARVIS is not running on the host "
+                f"({e.__class__.__name__})"
+            )
             await ws.close(CLOSE_UPSTREAM, "JARVIS is not running on the host")
             return
 
@@ -785,8 +793,11 @@ class Gateway:
         early = []
         try:
             while True:
-                line = await asyncio.wait_for(reader.readline(), timeout=5.0)
+                line = await asyncio.wait_for(
+                    reader.readline(), timeout=HANDSHAKE_SECONDS
+                )
                 if not line:
+                    logger.warning(f"web: JARVIS closed {login}'s new session")
                     await ws.close(CLOSE_UPSTREAM, "JARVIS closed the connection")
                     return False
                 msg = json.loads(line)
@@ -802,7 +813,11 @@ class Gateway:
                     )
                     return False
                 break
-        except (asyncio.TimeoutError, json.JSONDecodeError, OSError):
+        except (asyncio.TimeoutError, json.JSONDecodeError, OSError) as e:
+            logger.warning(
+                f"web: {login} turned away: JARVIS did not answer "
+                f"({e.__class__.__name__})"
+            )
             await ws.close(CLOSE_UPSTREAM, "JARVIS did not answer")
             return False
         await ws.send(json.dumps({"type": "gateway", "login": login, "role": role}))
@@ -885,6 +900,7 @@ class Gateway:
             while True:
                 line = await reader.readline()
                 if not line:
+                    logger.info(f"web: JARVIS closed {login}'s session")
                     await ws.close(CLOSE_UPSTREAM, "JARVIS closed the connection")
                     return
                 try:

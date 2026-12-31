@@ -20,7 +20,7 @@ from ..core.setup_queue import (
     value_error,
 )
 from ..core.skill_store import delete_skill, save_skill
-from . import action_events, stop, turns
+from . import action_events, installed_first, stop, turns
 from .goal_updates import apply_goal_updates, open_while_sending, without_ids
 from .llm_bridge import ask_llm
 from .output_hooks import emit_activity, get_embeddings, persist_assistant_turn
@@ -73,6 +73,7 @@ async def _handle_search_tools(
     entries = result.get("results", [])
     mode = result.get("mode", "unknown")
     _remember_names(app, entries)
+    installed_first.remember_search(app, entries)
     logger.info(
         f"JARVIS: search_tools '{capability}' → {len(entries)} result(s) via {mode}"
     )
@@ -1643,6 +1644,24 @@ async def act_on_root_response(
         context = build_root_context(app, logger)
         context += "\n" + plan_mode.refusal(action)
         retry = await ask_llm(app, logger, context, tag="root-plan", mode="root")
+        await app._act_on_root_response(retry, depth + 1)
+        return
+    held = (
+        installed_first.install_note(app, parsed.get("server_id", ""))
+        if action == "install_server"
+        else ""
+    )
+    if held:
+        # Before the comment and the "Installing …" line, like plan mode: the
+        # install may not happen at all.
+        logger.info(
+            f"JARVIS: install of {parsed.get('server_id')} sent back once: an "
+            "installed server came up in the same search"
+        )
+        context = build_root_context(app, logger) + "\n" + held
+        retry = await ask_llm(
+            app, logger, context, tag="root-install-held", mode="root"
+        )
         await app._act_on_root_response(retry, depth + 1)
         return
     if not _say_comment(app, response, action):
