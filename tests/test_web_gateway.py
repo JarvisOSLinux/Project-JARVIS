@@ -1177,3 +1177,72 @@ class TestFixedLogin:
         # A web page the phone has open cannot reach JARVIS by rebinding its name.
         assert not wg.host_ok({"Host": "evil.example.com:8318"}, None, direct=True)
         assert not wg.host_ok({"Host": "100.64.0.11:8318"}, None, direct=False)
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+class TestATurnedAwayPageIsLogged:
+    """2026-12-30: after a restart the page was turned away with 4010 and the
+    gateway's log had nothing after "Started"; nobody could see why it sat
+    offline."""
+
+    async def _closed(self, url, login="t@example.com"):
+        async with connect(url, additional_headers=_wire(url, login)) as ws:
+            with pytest.raises(ConnectionClosed) as err:
+                while True:
+                    await asyncio.wait_for(ws.recv(), 5)
+        return err.value.rcvd
+
+    async def test_jarvis_not_running(self, tmp_path, caplog):
+        daemon, server, url, _ = await _boot(tmp_path, {"t@example.com": "owner"})
+        await daemon.stop()
+        if os.path.exists(daemon.path):
+            os.unlink(daemon.path)
+        try:
+            with caplog.at_level("INFO", logger=wg.logger.name):
+                closed = await self._closed(url)
+            assert closed.code == wg.CLOSE_UPSTREAM
+            assert "t@example.com turned away: JARVIS is not running" in caplog.text
+        finally:
+            server.close()
+
+    async def test_jarvis_not_answering(self, tmp_path, caplog, monkeypatch):
+        monkeypatch.setattr(wg, "HANDSHAKE_SECONDS", 0.3)
+        path = str(tmp_path / "silent.sock")
+
+        async def silent(reader, writer):
+            await reader.read()
+
+        silent_daemon = await asyncio.start_unix_server(silent, path)
+        daemon, server, url, gateway = await _boot(tmp_path, {"t@example.com": "owner"})
+        gateway.gui_socket = path
+        try:
+            with caplog.at_level("INFO", logger=wg.logger.name):
+                closed = await self._closed(url)
+            assert (
+                closed.code == wg.CLOSE_UPSTREAM
+                and closed.reason == "JARVIS did not answer"
+            )
+            assert "t@example.com turned away: JARVIS did not answer" in caplog.text
+        finally:
+            server.close()
+            silent_daemon.close()
+            await daemon.stop()
+
+    async def test_jarvis_closing_a_session(self, tmp_path, caplog):
+        daemon, server, url, _ = await _boot(tmp_path, {"t@example.com": "owner"})
+        try:
+            with caplog.at_level("INFO", logger=wg.logger.name):
+                async with connect(
+                    url, additional_headers=_wire(url, "t@example.com")
+                ) as ws:
+                    await ws.recv()
+                    await asyncio.sleep(0.2)
+                    await daemon.stop()
+                    with pytest.raises(ConnectionClosed) as err:
+                        while True:
+                            await asyncio.wait_for(ws.recv(), 5)
+            assert err.value.rcvd.code == wg.CLOSE_UPSTREAM
+            assert "JARVIS closed t@example.com's session" in caplog.text
+        finally:
+            server.close()

@@ -143,8 +143,12 @@ class Jarvis:
         try:
             self.askpass = await start_askpass_relay(self, logger)
             await connect_dispatch_nonfatal(self.dispatch, logger)
-            await bootstrap_tool_index_nonfatal(self.dispatch, self._embeddings, logger)
             runtime_tasks = await start_runtime_services(self, logger)
+            # Beside the sockets: it fetches every registry source, and before
+            # them it held every client off for 76 s (2026-12-30).
+            runtime_tasks["index_sync"] = asyncio.create_task(
+                bootstrap_tool_index_nonfatal(self.dispatch, self._embeddings, logger)
+            )
             logger.info("JARVIS: Event loop started")
 
             async for event in self.events:
@@ -157,6 +161,7 @@ class Jarvis:
             # cancelling it clears self._gui_clients in its own cleanup, so
             # anything broadcast after that point reaches nobody (#146).
             await broadcast_shutdown_notice(self, logger)
+            cancel_task_if_running(runtime_tasks.get("index_sync"))
             cancel_task_if_running(runtime_tasks.get("input_socket"))
             cancel_task_if_running(runtime_tasks.get("output_socket"))
             cancel_task_if_running(runtime_tasks.get("gui_socket"))
