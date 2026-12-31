@@ -69,20 +69,24 @@ async def connect_dispatch_nonfatal(dispatch: Any, logger: Logger) -> None:
 async def bootstrap_tool_index_nonfatal(
     dispatch: Any, embeddings: Any, logger: Logger
 ) -> None:
-    """Ensure embedding model and sync tool index when dispatch is available."""
+    """Ensure the embedding model and sync the tool index, when dispatch is up.
+
+    `Jarvis.run` runs this beside the sockets, not before them: it fetches every
+    registry source, and on 2026-12-30 it held every client off for 76 s after
+    a restart. Searches meanwhile use the index the last sync left. It no
+    longer counts servers first: `dmcp count` fetched every source again, and
+    the manifest of each entry naming no transport (all 44 of them), 42 s, to
+    decide whether a sync with nothing to sync was worth running.
+    """
     if not (dispatch.is_connected and embeddings):
         return
 
     try:
         await dispatch.ensure_embedding_model(embeddings)
-        count = await dispatch.server_count()
-        # registry count is always 0 through the MCP layer; use total instead.
-        total = count.get("total", 0)
-        if total > 0:
-            await dispatch.sync_index()
-            logger.info(f"JARVIS: Tool vector index synced ({total} servers)")
-        else:
-            logger.info("JARVIS: No servers to index")
+        await dispatch.sync_index()
+        logger.info("JARVIS: Tool vector index synced")
+    except asyncio.CancelledError:
+        raise
     except Exception as e:
         logger.warning(f"JARVIS: Tool index sync failed (non-fatal): {e}")
 
