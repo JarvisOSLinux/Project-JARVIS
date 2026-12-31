@@ -19,6 +19,10 @@ the phone's Stop on a task (socket `stop_task`). The task is killed, asking
 once more first for a package manager, and the model hears nothing from it.
 Its request is closed when nothing else of it is under way; otherwise its next
 turn is told the user stopped the task, so the model does not run it again.
+
+A task left running that stops at a question (its reminders show the same
+output, ending in "[Y/n]" or the like) is told in one line, once until it
+prints again: nobody else will ask the user (`waiting_line`).
 """
 
 from __future__ import annotations
@@ -78,6 +82,45 @@ def forget(app: Any, pids: Any) -> None:
     for pid in pids or ():
         _killed(app).discard(pid)
         _detached(app).pop(pid, None)
+        _reminded(app).pop(pid, None)
+
+
+def _reminded(app: Any) -> Dict[Any, tuple]:
+    """PID -> (what a left-running task's last reminder showed, told of it)."""
+    seen = getattr(app, "_detached_reminders", None)
+    if seen is None:
+        seen = app._detached_reminders = {}
+    return seen
+
+
+_RUNNING_FOR = re.compile(r"^Running for \d+s\s*")
+
+
+def waiting_line(app: Any, pid: Any, title: str, signal: Dict[str, Any]) -> None:
+    """Tell the user once that a task a stop left running waits at a question.
+
+    Yakup, 2026-12-28: when pacman asks for a confirmation, the user is told;
+    after a stop nothing else will, since the model hears nothing from such a
+    task. A reminder that shows what the last one did means it has gone
+    quiet. The stored line leaves the output out, which is the tool's (#165).
+    """
+    output = _RUNNING_FOR.sub("", action_events.signal_output(signal)[1])
+    seen = _reminded(app)
+    before = seen.get(pid)
+    if before is None or before[0] != output:
+        seen[pid] = (output, False)
+        return
+    if before[1]:
+        return
+    line = action_events.last_line(output)
+    if not action_events.looks_like_a_question(line):
+        return
+    seen[pid] = (output, True)
+    then = "Ask me to answer it, or /stop all to end it."
+    app.output_manager.handle_response(
+        {"output": f'{title} is waiting: "{line}". {then}'}
+    )
+    persist_assistant_turn(app, f"{title} is waiting for an answer. {then}")
 
 
 def _killed(app: Any) -> set:
@@ -106,7 +149,11 @@ def detached(app: Any, signal: Dict[str, Any], exit_data: Any = None) -> bool:
     if pid not in tasks:
         return False
     ended = exit_data if isinstance(exit_data, dict) else signal
-    if str(ended.get("type") or "").upper() in ("EXIT", "KILL", "TIMEOUT"):
+    kind = str(ended.get("type") or "").upper()
+    if kind == "REMIND":
+        waiting_line(app, pid, tasks[pid], signal)
+    elif kind in ("EXIT", "KILL", "TIMEOUT"):
+        _reminded(app).pop(pid, None)
         title = tasks.pop(pid)
         status, _ = action_events.outcome(ended)
         word = {"ok": "finished", "stopped": "was stopped"}.get(status, "failed")

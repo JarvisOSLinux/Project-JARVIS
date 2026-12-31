@@ -1114,7 +1114,7 @@ async def _resume_edit(app: Any, logger: Logger, pending: Any, edit: dict) -> No
 
     target = edit["target"]
     try:
-        edit_proposal.apply(target, edit["old"], edit["new"])
+        edit_proposal.apply(target, edit["before"], edit["after"])
     except edit_proposal.EditError as e:
         async with _card_turn(app, pending):
             context = build_root_context(app, logger) + f"\nEDIT_FAILED: {e}"
@@ -1149,11 +1149,6 @@ async def _resume_after_confirmation(app: Any, logger: Logger, pending: Any) -> 
     action_events.end(app, f"confirm:{pending.request_id}", *_confirm_outcome(pending))
     ended_meanwhile = turns.take_ended_under_card(app, pending.session_id)
 
-    edit = (getattr(pending, "dispatch_context", None) or {}).get("edit")
-    if isinstance(edit, dict):
-        await _resume_edit(app, logger, pending, edit)
-        return
-
     logger.info(
         f"JARVIS: Confirmation resolved: id={pending.request_id}, "
         f"approved={len(pending.approved_tasks)}, "
@@ -1174,6 +1169,13 @@ async def _resume_after_confirmation(app: Any, logger: Logger, pending: Any) -> 
                 },
             )
         )
+
+    # After the broadcast: an edit card decided on one screen stayed open on
+    # the others.
+    edit = (getattr(pending, "dispatch_context", None) or {}).get("edit")
+    if isinstance(edit, dict):
+        await _resume_edit(app, logger, pending, edit)
+        return
 
     if app.llm is None:
         logger.warning("Confirmation resolved but no LLM configured — ignoring")

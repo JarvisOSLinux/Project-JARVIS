@@ -554,6 +554,7 @@ async def dispatch_send(
     repeat = _done_before(app, session_id, tools_needing_confirmation, fingerprint)
     if repeat:
         return {"error": repeat}
+    await _note_what_it_answers(app, session_id, tools_needing_confirmation)
     _note_failed_before(app, session_id, tools_needing_confirmation)
     _note_waiting_alongside(app, session_id, tools_needing_confirmation)
 
@@ -784,6 +785,83 @@ def _add_note(detail: dict[str, Any], note: str) -> None:
 def _clip(text: str, limit: int) -> str:
     text = " ".join(str(text).split())
     return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
+
+
+# Characters of a running task's last line a card shows.
+ASKED_CHARS = 200
+
+
+def _still_running(app: Any, pid: Any) -> bool:
+    return pid not in getattr(app, "_signal_ledger", (set(), {}))[0]
+
+
+def _task_it_answers(app: Any, goal: Any, task: dict) -> tuple[Any, str, bool]:
+    """The running task a call types into or acts on: (pid, its name, named).
+
+    `named` when the call names the job (`job`, as the shell servers' job
+    tools take it); otherwise the request's one running task on the same
+    server, which counts only when its last line asks something. (None, "",
+    False) when there is none.
+    """
+    params = task.get("params") or {}
+    name = params.get("job") if isinstance(params, dict) else None
+    job = _jobs(app).get(name) if isinstance(name, str) else None
+    if job is not None:
+        if (
+            job["server"] == task.get("server")
+            and task.get("tool") != "run_job"
+            and _still_running(app, job["pid"])
+        ):
+            return job["pid"], f"job {name}", True
+        return None, "", False
+    if goal is None:
+        return None, "", False
+    tools = getattr(app, "_pid_tools", None) or {}
+    on_server = [
+        pid
+        for pid in getattr(goal, "task_pids", None) or ()
+        if (tools.get(pid) or (None,))[0] == task.get("server")
+        and _still_running(app, pid)
+    ]
+    if len(on_server) != 1:
+        return None, "", False
+    pid = on_server[0]
+    return pid, f"the running {tools[pid][1]}", False
+
+
+async def _note_what_it_answers(
+    app: Any, goal_id: Optional[str], details: list[dict[str, Any]]
+) -> None:
+    """Say on the card what the running task it answers last printed.
+
+    Yakup, 2026-12-27: when pacman asks for a confirmation, or anything asks
+    a question, the user is told. A send_input card read "y⏎ (job u)" and not
+    what it answered, ":: Proceed with installation? [Y/n]". The line is the
+    tool's text shown as the card shows a call's parameters, cut short.
+    """
+    goal = app.goals.get_goal(goal_id) if goal_id and hasattr(app, "goals") else None
+    targets = []
+    for detail in details:
+        pid, who, named = _task_it_answers(app, goal, detail["task"])
+        if pid is not None:
+            targets.append((detail, pid, who, named))
+    if not targets:
+        return
+    try:
+        listed = await app.dispatch.get_task_status(tail=JOB_READ_TAIL)
+    except Exception:
+        return
+    by_pid = {t.get("pid"): t for t in listed or [] if isinstance(t, dict)}
+    for detail, pid, who, named in targets:
+        tail = (by_pid.get(pid) or {}).get("tail")
+        if not tail:
+            continue
+        line = action_events.last_line(
+            action_events.signal_output({"data": tail})[1], ASKED_CHARS
+        )
+        if not line or not (named or action_events.looks_like_a_question(line)):
+            continue
+        _add_note(detail, f'{who} last printed "{line}"')
 
 
 def _note_failed_before(
