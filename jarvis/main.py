@@ -110,6 +110,13 @@ class Jarvis:
         self.sessions = SessionManager(
             self.contextor, blocks=self.components.get("block_log") or BlockLog()
         )
+        # What was allowed for a chat (#353) ends when it is left or deleted.
+        self.sessions.switch_listeners.append(
+            lambda current: self.confirmation.keep_only_chat(
+                getattr(current, "id", None)
+            )
+        )
+        self.sessions.delete_listeners.append(self.confirmation.forget_chat)
 
     # ------------------------------------------------------------------
     # Event-driven main loop

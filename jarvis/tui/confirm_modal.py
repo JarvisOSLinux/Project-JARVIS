@@ -18,14 +18,16 @@ from textual.screen import ModalScreen
 from textual.widgets import Button, Label, Static
 
 
-class ConfirmModal(ModalScreen[bool]):
+class ConfirmModal(ModalScreen[object]):
     """Modal dialog for tool-execution confirmation.
 
-    Dismissed with ``True`` (Allow) or ``False`` (Deny).
+    Dismissed with ``True`` (Allow), ``False`` (Deny) or ``"chat"`` (Allow for
+    this chat, offered only when every call on the card is elevated, #353).
     """
 
     BINDINGS = [
         Binding("y", "allow", "Allow", show=True),
+        Binding("a", "allow_chat", "Allow for this chat", show=True),
         Binding("n", "deny", "Deny", show=True),
         Binding("escape", "deny", "Deny", show=False),
     ]
@@ -77,6 +79,15 @@ class ConfirmModal(ModalScreen[bool]):
         from ..core.confirmation_manager import confirmation_line
 
         self._tool_lines = [confirmation_line(d) for d in tools_detail]
+        self._for_chat = bool(tools_detail) and all(
+            isinstance(d, dict) and d.get("allow_for_chat") is True
+            for d in tools_detail
+        )
+
+    def check_action(self, action: str, parameters: tuple) -> bool | None:
+        if action == "allow_chat" and not self._for_chat:
+            return None
+        return True
 
     def compose(self) -> ComposeResult:
         from rich.markup import escape
@@ -90,20 +101,35 @@ class ConfirmModal(ModalScreen[bool]):
                 id="confirm-tools",
                 markup=True,
             )
-            yield Static(
-                "[dim]Press Y / Allow to proceed, N / Deny or Esc to cancel.[/dim]",
-                id="confirm-hint",
-                markup=True,
-            )
+            hint = "Press Y / Allow to proceed, N / Deny or Esc to cancel."
+            if self._for_chat:
+                hint = (
+                    "Press Y / Allow to proceed, A to allow these calls for the "
+                    "rest of this chat, N / Deny or Esc to cancel."
+                )
+            yield Static(f"[dim]{hint}[/dim]", id="confirm-hint", markup=True)
             with Horizontal(id="confirm-buttons"):
                 yield Button("Allow  [Y]", id="btn-allow", variant="success")
+                if self._for_chat:
+                    yield Button(
+                        "Allow for this chat  [A]",
+                        id="btn-allow-chat",
+                        variant="primary",
+                    )
                 yield Button("Deny   [N]", id="btn-deny", variant="error")
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
+        if event.button.id == "btn-allow-chat":
+            self.dismiss("chat")
+            return
         self.dismiss(event.button.id == "btn-allow")
 
     def action_allow(self) -> None:
         self.dismiss(True)
+
+    def action_allow_chat(self) -> None:
+        if self._for_chat:
+            self.dismiss("chat")
 
     def action_deny(self) -> None:
         self.dismiss(False)

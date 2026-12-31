@@ -383,6 +383,12 @@ class TestUpdateSweep:
 
 
 class _FakeConfirmation:
+    def allowed_for_chat(self, *_args):
+        return False
+
+    def may_allow_for_chat(self, *_args):
+        return False
+
     def should_confirm(self, tool_meta, tool_name=None, params=None):
         return False
 

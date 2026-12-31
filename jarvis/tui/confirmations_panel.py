@@ -38,6 +38,7 @@ class ConfirmationsPanel(VerticalScroll):
         Binding("down", "move(1)", "Next task", show=False),
         Binding("left,right", "scope", "All / This session", show=False),
         Binding("y", "decide(True)", "Approve", show=False),
+        Binding("a", "allow_chat", "Allow for this chat", show=False),
         Binding("n", "decide(False)", "Deny", show=False),
         Binding("space", "mark", "Mark task", show=False),
         Binding("enter", "apply", "Approve marked", show=False),
@@ -150,7 +151,7 @@ class ConfirmationsPanel(VerticalScroll):
             line()
             line(
                 (
-                    "↑/↓ choose · y approve · n deny · Space mark · "
+                    "↑/↓ choose · y approve · n deny · a allow for this chat · Space mark · "
                     "Enter approve marked · ←/→ All/This session · Esc back",
                     "dim",
                 )
@@ -208,6 +209,21 @@ class ConfirmationsPanel(VerticalScroll):
             return
         kind = "approve_confirmation" if approve else "deny_confirmation"
         self._send({"type": kind, "id": self._cursor[0]})
+
+    def action_allow_chat(self) -> None:
+        if self._cursor is None:
+            self.notify("↑/↓ choose a confirmation first.")
+            return
+        entry = next((e for e in self._pending if e.get("id") == self._cursor[0]), {})
+        if entry.get("allow_for_chat") is not True:
+            self.notify(
+                "Only a card of elevated calls can be allowed for the chat; "
+                "y approves this one."
+            )
+            return
+        self._send(
+            {"type": "approve_confirmation", "id": self._cursor[0], "for_chat": True}
+        )
 
     def action_apply(self) -> None:
         if self._cursor is None:

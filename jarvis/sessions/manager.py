@@ -43,14 +43,20 @@ class SessionManager:
         # Not when a first message starts a session implicitly: that
         # conversation simply goes on.
         self.on_switch: Optional[Callable[[Optional[Session]], None]] = None
+        # Told of the same moves, for the engine itself (on_switch is the
+        # front end's): leaving a chat ends what was allowed in it (#353).
+        self.switch_listeners: List[Callable[[Optional[Session]], None]] = []
+        # Told the id of every session deleted, current or not.
+        self.delete_listeners: List[Callable[[str], None]] = []
 
     def _announce(self) -> None:
-        if self.on_switch is None:
-            return
-        try:
-            self.on_switch(self._current)
-        except Exception as e:
-            logger.warning(f"Sessions: a switch listener failed: {e}")
+        for listener in [self.on_switch, *self.switch_listeners]:
+            if listener is None:
+                continue
+            try:
+                listener(self._current)
+            except Exception as e:
+                logger.warning(f"Sessions: a switch listener failed: {e}")
 
     # ------------------------------------------------------------------
     # Current-session pointer
@@ -212,6 +218,11 @@ class SessionManager:
             return False
         self.blocks.delete(session_id)
         attachments.delete_session(session_id)
+        for listener in self.delete_listeners:
+            try:
+                listener(session_id)
+            except Exception as e:
+                logger.warning(f"Sessions: a delete listener failed: {e}")
 
         if self._current and self._current.id == session_id:
             self._current = None

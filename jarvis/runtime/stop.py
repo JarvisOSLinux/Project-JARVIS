@@ -275,6 +275,11 @@ async def stop_session(app: Any, logger: Logger, *, kill: bool = False) -> str:
         turn.cancel()
 
     denied = turns_.close_cards(app, goal_ids, "denied", "Stopped.")
+    # A stop also takes back what was allowed for this chat (#353).
+    sessions = getattr(app, "sessions", None)
+    forget = getattr(getattr(app, "confirmation", None), "forget_chat", None)
+    if callable(forget) and sessions is not None:
+        forget(getattr(sessions, "current_id", None))
 
     timers = [g.timer_pid for g in goals if g.timer_pid]
     dispatch = getattr(app, "dispatch", None)
