@@ -28,8 +28,9 @@ ACTIONS_SHOWN = 12
 ACTION_ANSWER_CHARS = 400
 ACTIONS_CHARS = 4000
 # A search or a read of a server's tools changes nothing; an approval granted
-# shows as the tool run that follows it.
-_ACTION_KINDS = ("tool", "install", "confirm")
+# shows as the tool run that follows it. A web search or page read is kept:
+# what it found is what a later turn may need again.
+_ACTION_KINDS = ("tool", "install", "confirm", "web")
 STILL_RUNNING = "still running"
 
 

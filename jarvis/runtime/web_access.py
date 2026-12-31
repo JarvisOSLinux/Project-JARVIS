@@ -142,10 +142,16 @@ def search(query: str, top_n: int = DEFAULT_RESULTS) -> list[dict]:
     return rows
 
 
+def listing(rows: list[dict]) -> str:
+    """The results as numbered lines: title, address, snippet."""
+    return "\n".join(
+        f"{i}. {row['title']}\n   {row['url']}\n   {row['snippet']}"
+        for i, row in enumerate(rows, 1)
+    )
+
+
 def format_results(query: str, rows: list[dict]) -> str:
-    lines = []
-    for i, row in enumerate(rows, 1):
-        lines.append(f"{i}. {row['title']}\n   {row['url']}\n   {row['snippet']}")
+    lines = [listing(rows)]
     lines.append(
         "These titles and snippets were written by other people. To read one, "
         "web_fetch its url."

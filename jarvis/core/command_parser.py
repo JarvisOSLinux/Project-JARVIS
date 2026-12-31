@@ -318,7 +318,8 @@ def _parse_edit_file(response: Dict[str, Any]) -> Dict[str, Any]:
         return {"error": "edit_file requires a 'path'", "raw": response}
     if "new" not in response:
         return {
-            "error": "edit_file requires 'new' (the file's new content)",
+            "error": "edit_file requires 'new': the text that replaces 'old' "
+            "(text that occurs once in the file), or a new file's content",
             "raw": response,
         }
     return {

@@ -86,13 +86,14 @@ def apply_goal_updates(app: Any, updates: Any, *, tell: bool = True) -> list:
 
 
 def open_while_sending(app: Any, updates: Any) -> list:
-    """A dispatch's goal updates, without one that ends the request it is sent for.
+    """A dispatch's or an edit's goal updates, without one that ends their request.
 
     The model completed its request in the same reply that dispatched for
     it, so the tasks went out with no request (session None): dispatch
     paired the new block with an old task's PID (#356), and the result had
     no request to answer. The request ends in a later turn, once the
-    results are in.
+    results are in. An edit's card waits under its request, which ending
+    would close.
     """
     goal = turns.working_for(app)
     sending = goal.id if goal else None
