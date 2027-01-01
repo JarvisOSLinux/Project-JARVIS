@@ -500,9 +500,18 @@ async def dispatch_send(
 
     # FORBIDDEN means the tool never runs (mcp-registry#88): refused here, ahead
     # of should_confirm, because that is the layer allow_all skips.
-    forbidden, metas = await _refuse_forbidden(app, logger, tasks)
+    forbidden, metas, refused = await _refuse_forbidden(
+        app, logger, tasks, partial=True
+    )
     if forbidden:
         return {"error": forbidden}
+    not_sent = ""
+    if refused:
+        not_sent = _not_sent_note(tasks, refused)
+        dropped = {index for index, _ in refused}
+        # In place: the caller pairs the pids dispatch returns with these tasks.
+        tasks[:] = [t for i, t in enumerate(tasks) if i not in dropped]
+        metas = [m for i, m in enumerate(metas) if i not in dropped]
 
     chat = _Chat(app, session_id)
     for task, tool_meta in zip(tasks, metas):
@@ -549,11 +558,14 @@ async def dispatch_send(
             approved_tasks.append(task)
 
     if not tools_needing_confirmation:
-        return await app.dispatch.send_tasks(approved_tasks, session_id=session_id)
+        return _with_not_sent(
+            await app.dispatch.send_tasks(approved_tasks, session_id=session_id),
+            not_sent,
+        )
 
     repeat = _done_before(app, session_id, tools_needing_confirmation, fingerprint)
     if repeat:
-        return {"error": repeat}
+        return _with_not_sent({"error": repeat}, not_sent)
     await _note_what_it_answers(app, session_id, tools_needing_confirmation)
     _note_failed_before(app, session_id, tools_needing_confirmation)
     _note_waiting_alongside(app, session_id, tools_needing_confirmation)
@@ -602,11 +614,24 @@ async def dispatch_send(
         + ("…" if len(tool_names) > 3 else ""),
         kind="dispatch",
     )
-    return {
-        "awaiting_confirmation": True,
-        "confirmation_id": request_id,
-        "tools_pending": tool_names,
-    }
+    return _with_not_sent(
+        {
+            "awaiting_confirmation": True,
+            "confirmation_id": request_id,
+            "tools_pending": tool_names,
+        },
+        not_sent,
+    )
+
+
+def _with_not_sent(result: Any, not_sent: str) -> Any:
+    """The result, carrying what the batch held back: in its error, which the
+    model reads now, or beside it, for the request's next turn."""
+    if not not_sent or not isinstance(result, dict):
+        return result
+    if "error" in result:
+        return {**result, "error": f"{result['error']} {not_sent}"}
+    return {**result, "not_sent": not_sent}
 
 
 def _unknown_tool(task: dict[str, Any], listed: Optional[list[str]]) -> str:
@@ -948,21 +973,29 @@ def _note_waiting_alongside(
 
 
 async def _refuse_forbidden(
-    app: Any, logger: Logger, tasks: list[dict[str, Any]]
-) -> tuple[str, list[dict[str, Any]]]:
-    """The refusal for a batch that cannot run, or "", and the metadata.
+    app: Any, logger: Logger, tasks: list[dict[str, Any]], partial: bool = False
+) -> tuple[str, list[dict[str, Any]], list[tuple[int, str]]]:
+    """The refusal for a batch that cannot run, or "", the metadata, and the
+    calls that cannot run when the rest may.
 
-    Every task is checked before any is sent, so the whole batch is refused,
-    not part of it: a server that is not installed, a tool it does not
-    list, parameters its schema rejects, or a FORBIDDEN tool. Each would
-    otherwise reach the user as an approval card for a call that cannot work.
+    Every task is checked before any is sent: a server that is not installed,
+    a tool it does not list, or parameters its schema rejects would otherwise
+    reach the user as an approval card for a call that cannot work. Such a
+    call refuses the whole batch, unless `partial`: then it is listed with its
+    refusal and the batch's other calls may go (Test D, 2027-01-01: a
+    calendar read missing a parameter held back the create beside it twice,
+    and its card came 75 s late). Every call refused refuses the batch, and a
+    FORBIDDEN tool always does.
     """
     metas: list[dict[str, Any]] = []
-    for task in tasks:
+    refused: list[tuple[int, str]] = []
+    for index, task in enumerate(tasks):
         tool_meta = await get_tool_metadata(app, logger, task)
         missing_server = tool_meta.pop("server_missing", False)
         unknown = _unknown_tool(task, tool_meta.pop("server_tools", None))
         metas.append(tool_meta)
+        cannot = ""
+        named = f"{task.get('server', '?')}.{task.get('tool', '?')}"
         if missing_server:
             logger.warning(
                 f"JARVIS: Dispatch refused, no such server: {task.get('server')}"
@@ -970,20 +1003,25 @@ async def _refuse_forbidden(
             emit_activity(
                 app, f"Refused: no server {task.get('server')}", kind="dispatch"
             )
-            return await _no_such_server(app, logger, task.get("server")), metas
-        if unknown:
-            named = f"{task.get('server', '?')}.{task.get('tool', '?')}"
+            cannot = await _no_such_server(app, logger, task.get("server"))
+        elif unknown:
             logger.warning(f"JARVIS: Dispatch refused, no such tool: {named}")
             emit_activity(app, f"Refused: no tool {named}", kind="dispatch")
-            return unknown, metas
-        lacking = _bad_params(task, tool_meta)
-        if lacking:
-            named = f"{task.get('server', '?')}.{task.get('tool', '?')}"
-            logger.warning(f"JARVIS: Dispatch refused, parameters rejected: {named}")
-            emit_activity(
-                app, f"Sent back: {named}'s parameters do not fit", kind="dispatch"
-            )
-            return lacking, metas
+            cannot = unknown
+        else:
+            cannot = _bad_params(task, tool_meta)
+            if cannot:
+                logger.warning(
+                    f"JARVIS: Dispatch refused, parameters rejected: {named}"
+                )
+                emit_activity(
+                    app, f"Sent back: {named}'s parameters do not fit", kind="dispatch"
+                )
+        if cannot:
+            if not partial:
+                return cannot, metas, []
+            refused.append((index, cannot))
+            continue
         if (
             classify(task.get("tool"), tool_meta, task.get("params"))
             >= ThreatLevel.FORBIDDEN
@@ -992,13 +1030,54 @@ async def _refuse_forbidden(
             logger.warning(f"JARVIS: Dispatch blocked, FORBIDDEN tool: {blocked}")
             emit_activity(app, f"Blocked, forbidden: {blocked}", kind="dispatch")
             return (
-                f"Dispatch refused: {blocked} is classed FORBIDDEN and never "
-                "runs, whatever the user confirms or the confirmation mode. "
-                "Nothing in this batch was sent. Do not retry it or look for "
-                "another route to the same effect. Tell the user what was "
-                "blocked and why, then ask what they want to do instead."
-            ), metas
-    return "", metas
+                (
+                    f"Dispatch refused: {blocked} is classed FORBIDDEN and never "
+                    "runs, whatever the user confirms or the confirmation mode. "
+                    "Nothing in this batch was sent. Do not retry it or look for "
+                    "another route to the same effect. Tell the user what was "
+                    "blocked and why, then ask what they want to do instead."
+                ),
+                metas,
+                [],
+            )
+    if refused and len(refused) == len(tasks):
+        return " ".join(text for _, text in refused), metas, []
+    return "", metas, refused
+
+
+def _not_sent_note(tasks: list[dict[str, Any]], refused: list[tuple[int, str]]) -> str:
+    """NOT_SENT: the calls of a batch held back while the rest went ahead."""
+    reasons = []
+    for index, text in refused:
+        text = text.replace(", so nothing in this batch was sent.", ".")
+        text = text.replace(" Nothing in this batch was sent.", "")
+        text = text.removeprefix("Dispatch refused: ")
+        reasons.append(f"{_step(tasks[index])}: {text}")
+    return (
+        "NOT_SENT: from the batch you sent, "
+        f"{'this call was' if len(refused) == 1 else 'these calls were'} held back "
+        f"and the rest went ahead, so do not send the rest again. {' | '.join(reasons)}"
+    )
+
+
+def _held_back(app: Any) -> dict:
+    held = getattr(app, "_not_sent_notes", None)
+    if not isinstance(held, dict):
+        held = app._not_sent_notes = {}
+    return held
+
+
+def keep_not_sent(app: Any, goal_id: Optional[str], note: str) -> None:
+    """Keep a NOT_SENT note for the next turn of its request."""
+    if goal_id and note:
+        held = _held_back(app)
+        held[goal_id] = (held.get(goal_id, "") + "\n" + note).strip("\n")
+
+
+def not_sent_note(app: Any, goal_id: Optional[str]) -> str:
+    """For a request's next turn: what its last batch held back, once."""
+    note = _held_back(app).pop(goal_id, "") if goal_id else ""
+    return f"\n{note}" if note else ""
 
 
 async def refuse_approved(app: Any, logger: Logger, tasks: list[dict[str, Any]]) -> str:
@@ -1012,6 +1091,7 @@ async def refuse_approved(app: Any, logger: Logger, tasks: list[dict[str, Any]])
     if refused:
         logger.warning(f"JARVIS: {refused}")
         return refused
+    # The whole card: the user approved these calls together.
     forbidden = (await _refuse_forbidden(app, logger, tasks))[0]
     if forbidden:
         return forbidden
@@ -1224,6 +1304,8 @@ async def dispatch_execute_tasks(
         app, logger, tasks, session_id=goal_id, fingerprint=fingerprint
     )
 
+    if isinstance(result, dict):
+        keep_not_sent(app, goal_id, result.get("not_sent", ""))
     if isinstance(result, dict) and result.get("awaiting_confirmation"):
         logger.info(
             f"JARVIS: Root dispatch paused for confirmation "

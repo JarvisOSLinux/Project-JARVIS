@@ -130,13 +130,21 @@ class TestUnknownTool:
         )
         assert "your own actions" not in result["error"]
 
-    def test_the_sessions_batch_is_refused_whole(self, send):
+    def test_the_sessions_batch_goes_on_without_the_unknown_tool(self, send):
+        # Since 2027-01-01 a call that cannot run holds back only itself.
         app, result = send(
             _task(_CALDAV, "list_calendars"),
             _task(_CALDAV, "list_events"),
             _task(_SHELL, "status"),
         )
+        assert "error" not in result
+        assert "has no tool named 'status'" in result["not_sent"]
+        assert app.confirmation.requested is True
+
+    def test_a_batch_of_unknown_tools_is_refused_whole(self, send):
+        app, result = send(_task(_SHELL, "status"), _task(_CALDAV, "nope"))
         assert "has no tool named 'status'" in result["error"]
+        assert "has no tool named 'nope'" in result["error"]
         assert app.confirmation.requested is False
         assert app.dispatch.sent is None
 
@@ -179,7 +187,7 @@ class TestUnknownTool:
             dispatch_flow.get_tool_metadata(app, _LOG, _task(_CALDAV, "list_events"))
         )
         assert meta["server_tools"] == ["list_calendars", "list_events"]
-        refusal, metas = asyncio.run(
+        refusal, metas, _ = asyncio.run(
             dispatch_flow._refuse_forbidden(app, _LOG, [_task(_CALDAV, "list_events")])
         )
         assert refusal == ""
