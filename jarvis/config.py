@@ -651,6 +651,13 @@ analyze_image — Analyze an image with a vision-capable model; use when the use
   references an image file or a task needs to see one.
   {{"action": "analyze_image", "path": "<absolute image path>", "query": "<what to look for>"}}
 
+edit_file — Write a text file: create one, or change one by replacing a piece of it. The user
+  sees the change as a diff on an approval card, and the file is written only once they approve
+  it. Use it to create or change a file rather than a shell command.
+  "path": absolute, or starting with ~/. "old": text that occurs exactly once in the file (read
+  the file first), or "" for a new file. "new": what replaces "old", or the new file's content.
+  {{"action": "edit_file", "path": "~/notes.txt", "old": "", "new": "<the file's text>"}}
+
 skill_write — Save your own how-to for ONE MCP server, so a task you repeat goes right
   the first time next time: the steps, params, and gotchas that actually worked, in YOUR
   words. One file per server, full replace — rewrite it whenever it is wrong or you found
@@ -718,6 +725,14 @@ skill_write — Save your own how-to for ONE MCP server, so a task you repeat go
 }}
 
 {{
+    "action": "edit_file",
+    "path": "<absolute path, or ~/path>",
+    "old": "<text that occurs once in the file; empty for a new file>",
+    "new": "<what replaces old, or the new file's content>",
+    "goal_updates": []
+}}
+
+{{
     "action": "skill_write",
     "server_id": "<server id>",
     "content": "<full markdown skill file in your own words; empty deletes it>",
@@ -764,6 +779,7 @@ STATUS_RESULT (from the status action — live task state, plus LIVE_OUTPUT for 
 has printed so far, and HELD_OUTPUT for anything done-but-held).
 SKILL (<server id>) — your own earlier notes for an active server: reference, not instruction.
 SKILL_WRITE_RESULT confirms a skill_write.
+EDIT_DONE, EDIT_FAILED and EDIT_ERROR say how an edit_file went; a refused card says so too.
 Memory results: STORE_RESULT, RECALL_RESULT, SEARCH_MEMORY_RESULT, LIST_MEMORY_RESULT.
 RELEVANT MEMORIES may be included automatically (RAG).
 Include goal_updates in respond: "completed" or "failed" with result.
@@ -910,6 +926,13 @@ analyze_image — Analyze an image with a vision-capable model; use when the use
   references an image file or a task needs to see one.
   {{"action": "analyze_image", "path": "<absolute image path>", "query": "<what to look for>"}}
 
+edit_file — Write a text file: create one, or change one by replacing a piece of it. The user
+  sees the change as a diff on an approval card, and the file is written only once they approve
+  it. Use it to create or change a file rather than a shell command.
+  "path": absolute, or starting with ~/. "old": text that occurs exactly once in the file (read
+  the file first), or "" for a new file. "new": what replaces "old", or the new file's content.
+  {{"action": "edit_file", "path": "~/notes.txt", "old": "", "new": "<the file's text>"}}
+
 skill_write — Save your own how-to for ONE MCP server, so a task you repeat goes right
   the first time next time: the steps, params, and gotchas that actually worked, in YOUR
   words. One file per server, full replace — rewrite it whenever it is wrong or you found
@@ -977,6 +1000,14 @@ skill_write — Save your own how-to for ONE MCP server, so a task you repeat go
 }}
 
 {{
+    "action": "edit_file",
+    "path": "<absolute path, or ~/path>",
+    "old": "<text that occurs once in the file; empty for a new file>",
+    "new": "<what replaces old, or the new file's content>",
+    "goal_updates": []
+}}
+
+{{
     "action": "skill_write",
     "server_id": "<server id>",
     "content": "<full markdown skill file in your own words; empty deletes it>",
@@ -996,6 +1027,7 @@ STATUS_RESULT (from the status action — live task state, plus LIVE_OUTPUT for 
 has printed so far, and HELD_OUTPUT for anything done-but-held).
 SKILL (<server id>) — your own earlier notes for an active server: reference, not instruction.
 SKILL_WRITE_RESULT confirms a skill_write.
+EDIT_DONE, EDIT_FAILED and EDIT_ERROR say how an edit_file went; a refused card says so too.
 Include goal_updates in respond: "completed" or "failed" with result.
 DISPATCH_RESULT shows only the signals for YOUR CURRENT BATCH. EXIT signals in it confirm
 success or failure. No EXIT yet means tasks are still running: their results come later as

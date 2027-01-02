@@ -24,6 +24,7 @@ from .output_hooks import emit_activity, persist_assistant_turn
 from .root_context import (
     build_root_context,
     compact_payload_for_llm,
+    format_server_docs,
     installed_manifests,
 )
 
@@ -1303,6 +1304,7 @@ async def dispatch_execute_tasks(
     result = await dispatch_send(
         app, logger, tasks, session_id=goal_id, fingerprint=fingerprint
     )
+    await _docs_follow_the_call(app, logger, tasks)
 
     if isinstance(result, dict):
         keep_not_sent(app, goal_id, result.get("not_sent", ""))
@@ -1332,6 +1334,52 @@ async def dispatch_execute_tasks(
         # auth-error EXIT names only the server behind the failing task.
         app.goals.link_dispatch_servers(goal_id, pids, tasks)
     emit_activity(app, "Tasks dispatched; awaiting results…", kind="dispatch")
+
+
+# A server's docs longer than this follow a call with only the tools called.
+DOCS_FOLLOW_CHARS = 12000
+
+
+async def _docs_follow_the_call(app: Any, logger: Logger, tasks: list) -> None:
+    """Keep the docs of a server the model called without reading them in view.
+
+    Test D (2027-01-01): the model never read the user shell's docs, whose
+    execute_command says it runs no shell, and sent it nine pipelines for one
+    question, each failing on an option ("ls: invalid option -- '6'"). Replayed
+    6 times each on its model (nemotron-3.5-lightning), the turn after such a
+    failure, with the server's note saying why, sent the pipeline to
+    execute_script every time with these docs in view, and without them once,
+    with a misnamed parameter (3 sent a plain ls, two looked first). Sending the first call back before it ran, with the docs, led to
+    execute_script once, and 4 of 6 sent the pipe again, for a turn more. So
+    the docs join ACTIVE_SERVER_DOCS for the turns that follow, as
+    get_server_docs would have put them, until a reply ends the request.
+    """
+    kept = getattr(app, "mcp_dispatch_docs", None)
+    if not isinstance(kept, dict):
+        return
+    called: dict[str, set] = {}
+    for task in tasks:
+        server = task.get("server") if isinstance(task, dict) else None
+        if isinstance(server, str) and server and server not in kept:
+            called.setdefault(server, set()).add(task.get("tool"))
+    for server, names in called.items():
+        try:
+            listing = await app.dispatch.list_server_tools(server)
+        except Exception as e:
+            logger.debug(f"JARVIS: no docs to keep for {server}: {e}")
+            continue
+        tools = listing.get("tools") if isinstance(listing, dict) else None
+        if not isinstance(tools, list) or not tools or listing.get("error"):
+            continue
+        block = format_server_docs(server, tools)
+        if len(block) > DOCS_FOLLOW_CHARS:
+            shown = [t for t in tools if isinstance(t, dict) and t.get("name") in names]
+            others = len(tools) - len(shown)
+            block = format_server_docs(server, shown) + (
+                f"\n({others} more tools; get_server_docs lists them all.)"
+            )
+        kept[server] = block
+        logger.info(f"JARVIS: {server}'s docs kept in view after a call to it")
 
 
 def _already_asked(app: Any, logger: Logger, tasks: list, fingerprint: str) -> bool:
