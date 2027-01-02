@@ -3,8 +3,10 @@
 ipc_verify_peer is exercised over a real socket for Linux (SO_PEERCRED) and
 for the Windows interim token mechanism (pure Python, so it can run here
 without an actual Windows box) — those are the parts with real runtime
-behavior to check. macOS's LOCAL_PEERCRED path and the Windows named-pipe /
-WinRT toast code cannot be exercised on Linux CI and are not covered here.
+behavior to check. macOS's LOCAL_PEERCRED path cannot get a real Darwin
+socket here, but its xucred struct layout is pinned below; the Windows
+named-pipe / WinRT toast code cannot be exercised on Linux CI and is not
+covered here.
 """
 
 from __future__ import annotations
@@ -13,12 +15,18 @@ import asyncio
 import errno
 import os
 import socket
+import struct
 import sys
 
 import pytest
 
 from jarvis.platform.linux import LinuxPlatform
-from jarvis.platform.macos import MacOSPlatform, _applescript_quote
+from jarvis.platform.macos import (
+    _XUCRED_FMT,
+    _XUCRED_SIZE,
+    MacOSPlatform,
+    _applescript_quote,
+)
 from jarvis.platform.windows import WindowsPlatform
 
 
@@ -78,6 +86,73 @@ class TestLinuxIpcVerifyPeer:
         p.ipc_cleanup(sock_path)
 
         assert results == [True]
+
+
+class TestMacosXucredLayout:
+    """Pin the xucred byte layout MacOSPlatform.ipc_verify_peer unpacks.
+
+    LOCAL_PEERCRED hands back Darwin's `struct xucred`
+    (`xnu bsd/sys/ucred.h`): u_int cr_version, uid_t cr_uid, short
+    cr_ngroups, gid_t cr_groups[16] — 4 + 4 + 2 + (2 padding to align
+    cr_groups) + 64 = 76 bytes. struct.calcsize("IIh16i") reproduces that
+    under native alignment on every platform Python ships for Darwin
+    (LP64: int/uid_t/gid_t 4 bytes, short 2), which is why this passes on
+    Linux CI too. Real-Darwin acceptance is issue #226; this pins the
+    layout so edits to _XUCRED_FMT can't silently break it.
+    """
+
+    def test_format_string_size_is_76(self):
+        # Native alignment, exactly as struct.unpack(_XUCRED_FMT, ...) reads
+        # it in ipc_verify_peer: the leading "@" is implicit.
+        assert struct.calcsize(_XUCRED_FMT) == 76
+        assert _XUCRED_SIZE == 76
+
+    def test_hand_built_blob_parses_uid(self, monkeypatch):
+        p = MacOSPlatform()
+        blob = struct.pack(_XUCRED_FMT, 0, 1000, 1, *[42] * 16)
+        assert (
+            len(blob) == _XUCRED_SIZE
+        ), "hand-built blob must match the size requested from getsockopt"
+
+        class FakeSock:
+            def getsockopt(self, level, optname, buflen):
+                assert (level, optname) == (0, 0x001)  # SOL_LOCAL, LOCAL_PEERCRED
+                return blob
+
+        class FakeWriter:
+            def get_extra_info(self, name):
+                assert name == "socket"
+                return FakeSock()
+
+        monkeypatch.setattr("jarvis.platform.macos.os.getuid", lambda: 1000)
+        assert asyncio.run(p.ipc_verify_peer(None, FakeWriter())) is True
+
+        # A different uid in the same layout must be rejected...
+        blob = struct.pack(_XUCRED_FMT, 0, 1001, 1, *[42] * 16)
+        assert asyncio.run(p.ipc_verify_peer(None, FakeWriter())) is False
+
+        # ...and a socket error falls back to True (file-mode boundary).
+        class BrokenSock:
+            def getsockopt(self, level, optname, buflen):
+                raise OSError
+
+        class BrokenWriter:
+            def get_extra_info(self, name):
+                return BrokenSock()
+
+        assert asyncio.run(p.ipc_verify_peer(None, BrokenWriter())) is True
+
+    def test_native_layout_matches_member_offsets(self):
+        # Byte-by-byte pin of the documented member layout: version at 0,
+        # uid at 4, ngroups at 8, 2 bytes of padding, groups at 12.
+        fmt = "=IIh2x16i"
+        assert struct.calcsize(fmt) == 76  # same 76 with explicit padding
+        packed = struct.pack(fmt, 0, 1000, 1, *range(12, 28))
+        fields = struct.unpack(_XUCRED_FMT, packed)
+        assert fields[0] == 0  # cr_version (XUCRED_VERSION)
+        assert fields[1] == 1000  # cr_uid
+        assert fields[2] == 1  # cr_ngroups
+        assert list(fields[3:]) == list(range(12, 28))  # cr_groups
 
 
 class TestIpcServerTakeover:
