@@ -60,7 +60,7 @@ class _Dispatch:
 
 @pytest.fixture
 def execute(tmp_path, monkeypatch):
-    def go(tasks, listings=_LISTINGS, kept=None, result=None):
+    def go(tasks, listings=_LISTINGS, kept=None, result=None, send=None):
         goals = GoalManager(archive_dir=str(tmp_path))
         goal = goals.add_goal("five biggest files", chat_session="s1")
         app = SimpleNamespace(
@@ -74,7 +74,7 @@ def execute(tmp_path, monkeypatch):
         monkeypatch.setattr(
             dispatch_flow,
             "dispatch_send",
-            AsyncMock(return_value=result or {"pids": [1]}),
+            AsyncMock(side_effect=send, return_value=result or {"pids": [1]}),
         )
         monkeypatch.setattr(dispatch_flow, "emit_activity", lambda *a, **k: None)
         contexts = []
@@ -141,3 +141,17 @@ class TestTheDocsFollowTheCall:
         )
 
         assert _SHELL in contexts[0]
+
+    def test_a_call_held_back_beside_others_keeps_its_docs(self, execute):
+        # dispatch_send leaves in the caller's list only what it sent.
+        async def send(app, logger, tasks, **kwargs):
+            tasks[:] = tasks[:1]
+            return {"pids": [1], "not_sent": "NOT_SENT: create-event …"}
+
+        app, _ = execute(
+            [_call(_SHELL, "execute_command"), _call(_BIG, "create-event")],
+            send=send,
+        )
+
+        assert _SHELL in app.mcp_dispatch_docs
+        assert "create-event" in app.mcp_dispatch_docs[_BIG]

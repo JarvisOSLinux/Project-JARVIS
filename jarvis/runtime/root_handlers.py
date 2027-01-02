@@ -867,7 +867,12 @@ async def _answer_signals(
     for outcome in outcomes:
         context += await _tools_after_login(app, logger, outcome)
     context += stop.stopped_note(app, goal_id)
-    from .dispatch_flow import job_note
+    from .dispatch_flow import job_note, not_sent_note
+
+    if not asked:
+        # A turn under the request's card may only wait or speak, so what the
+        # batch held back waits for one that can send it.
+        context += not_sent_note(app, goal_id)
 
     if asked:
         context += _card_note(asked)
@@ -1182,8 +1187,14 @@ async def _resume_after_confirmation(app: Any, logger: Logger, pending: Any) -> 
         return
 
     if pending.denied_tools and not pending.approved_tasks:
+        from .dispatch_flow import not_sent_note
+
         async with _card_turn(app, pending):
-            context = build_root_context(app, logger) + _denial_note(pending)
+            context = (
+                build_root_context(app, logger)
+                + _denial_note(pending)
+                + not_sent_note(app, pending.session_id)
+            )
             response = await ask_llm(
                 app, logger, context, tag="root-confirmation-denied", mode="root"
             )
