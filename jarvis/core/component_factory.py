@@ -462,10 +462,19 @@ class ComponentFactory:
         Returns:
             Dictionary of all initialized components
         """
+        import time as _t
         components = {}
+        _t0 = _t.perf_counter()
+        _t_start = _t0
+        def _phase(name):
+            nonlocal _t0
+            now = _t.perf_counter()
+            logger.info(f"BOOT: {name} took {(now-_t0)*1000:.0f}ms")
+            _t0 = now
 
         # Kernel integration client (started first — LLM providers may use keyring)
         components["kernel_client"] = ComponentFactory.create_kernel_client()
+        _phase("kernel_client")
 
         # Shared embeddings instance — used by both contextor (memory)
         # and dispatch (semantic tool discovery). Created once, shared.
@@ -475,16 +484,23 @@ class ComponentFactory:
                 from ..contextor.embeddings import LlamaEmbeddings
 
                 embeddings = LlamaEmbeddings(model=Config.EMBED_MODEL)
-                if not embeddings.ensure_model():
-                    logger.warning(
-                        f"Embedding model '{Config.EMBED_MODEL}' not available. "
-                        f"Semantic search disabled."
-                    )
-                    embeddings = None
+                # Defer model ensure to first use (lazy) to speed up startup.
+                # Only eagerly ensure if JARVIS_EAGER_EMBEDDINGS is set.
+                import os as _os
+                if _os.environ.get("JARVIS_EAGER_EMBEDDINGS", "").lower() in ("1", "true", "yes"):
+                    if not embeddings.ensure_model():
+                        logger.warning(
+                            f"Embedding model '{Config.EMBED_MODEL}' not available. "
+                            f"Semantic search disabled."
+                        )
+                        embeddings = None
+                    else:
+                        logger.info("Embeddings: model ready eagerly (JARVIS_EAGER_EMBEDDINGS)")
             except ImportError as e:
                 logger.warning(f"Embeddings unavailable: {e}")
             except Exception as e:
                 logger.warning(f"Embeddings init failed (non-fatal): {e}")
+        _phase("embeddings")
 
         # One-shot warning when embedding tool discovery was requested but
         # no embeddings instance was produced. Dispatch will silently fall
@@ -507,11 +523,14 @@ class ComponentFactory:
                 components["contextor"] = None
         else:
             components["contextor"] = None
+        _phase("contextor")
 
         # LLM — no longer needs contextor (RAG is handled in main.py)
         components["llm"] = ComponentFactory.create_llm()
+        _phase("llm")
 
         components["dispatch_adapter"] = ComponentFactory.create_dispatch_adapter()
+        _phase("dispatch")
         components["goal_manager"] = ComponentFactory.create_goal_manager()
         components["event_merger"] = ComponentFactory.create_event_merger()
         components["task_parser"] = ComponentFactory.create_task_parser()
@@ -520,9 +539,11 @@ class ComponentFactory:
         components["confirmation_manager"] = (
             ComponentFactory.create_confirmation_manager()
         )
+        _phase("core_services")
 
         # TTS (optional - only if voice output enabled and available)
         components["tts"] = ComponentFactory.create_tts_optional()
+        _phase("tts")
 
         # Shared echo canceller (Project-JARVIS#143) -- built after TTS so it
         # can match the reference signal's sample rate, then handed to TTS
@@ -558,5 +579,8 @@ class ComponentFactory:
             k_provider = provider_from_config(pname)
             kernel_client.report_provider(k_provider, model)
 
+        # Total wall time from start of create_all_components
+        _phase("kernel_report")
+        logger.info(f"BOOT: TOTAL create_all_components = {(_t.perf_counter()-_t_start)*1000:.0f}ms")
         logger.info("Initiations Complete!")
         return components
