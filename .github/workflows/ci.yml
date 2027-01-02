@@ -69,3 +69,52 @@ jobs:
 
       - name: Run pytest
         run: pytest -m "not integration and not manual and not slow" -k "not voice_activation"
+
+  # Cross-platform legs for #226 (macOS) and #225 (Windows). Both run the same
+  # suite as the Ubuntu leg on [dev,web]: `web` is only `websockets`, which is
+  # pure Python, and test_web_gateway.py importorskips it, so leaving it out
+  # would silently skip that file. Voice/tui/aec extras are deliberately not
+  # installed: `voice` pulls vosk (per-OS wheels) and `voice-aec` needs a C++
+  # toolchain; the tests that need them already skip via skipif/importorskip.
+  #
+  # continue-on-error is on until the first run's failures are triaged; flip
+  # both to false once they are green.
+  tests-macos:
+    name: Test suite (macOS)
+    runs-on: macos-latest
+    continue-on-error: true
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install project with dev dependencies
+        run: pip install -e ".[dev,web]"
+
+      - name: Run pytest
+        run: pytest -m "not integration and not manual and not slow" -k "not voice_activation" -q
+
+  tests-windows:
+    name: Test suite (Windows)
+    runs-on: windows-latest
+    continue-on-error: true
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install project with dev dependencies
+        run: pip install -e ".[dev,web]"
+
+      - name: Run pytest
+        run: pytest -m "not integration and not manual and not slow" -k "not voice_activation" -q
