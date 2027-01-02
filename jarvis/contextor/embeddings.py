@@ -43,18 +43,34 @@ class LlamaEmbeddings:
 
         self._httpx = httpx
         self._dim: int | None = None
+        self._ensured: bool = False
         logger.info(f"Embeddings: Using model '{self.model}' at {self.base_url}")
 
     @property
     def dimension(self) -> int:
         """Return embedding dimension, probing the model on first call."""
+        self._ensure()
         if self._dim is None:
             probe = self.embed_single("hello")
             self._dim = len(probe)
             logger.info(f"Embeddings: Detected dimension = {self._dim}")
         return self._dim
 
+    def _ensure(self) -> None:
+        """Start the embedding server on first use, not at construction."""
+        if self._ensured:
+            return
+        if not self.ensure_model():
+            # Leave a flag so a later call can retry after the server starts.
+            self._server = (
+                None
+                if self.base_url
+                else runner.get_server(self.model, Config.EMBED_PORT, embedding=True)
+            )
+        self._ensured = True
+
     def _request(self, texts: List[str]) -> List[List[float]]:
+        self._ensure()
         response = self._httpx.post(
             f"{self.base_url}/v1/embeddings",
             json={"model": self.model, "input": texts},
