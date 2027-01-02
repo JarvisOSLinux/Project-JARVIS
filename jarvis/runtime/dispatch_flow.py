@@ -1301,10 +1301,13 @@ async def dispatch_execute_tasks(
             _short_circuit_repeat(app, logger, goal_id, tasks, fingerprint)
             return
 
+    called = list(tasks)
     result = await dispatch_send(
         app, logger, tasks, session_id=goal_id, fingerprint=fingerprint
     )
-    await _docs_follow_the_call(app, logger, tasks)
+    # dispatch_send leaves in tasks only what it sent, and a call it held back
+    # for parameters its tool's schema rejects is the one the docs help most.
+    await _docs_follow_the_call(app, logger, called)
 
     if isinstance(result, dict):
         keep_not_sent(app, goal_id, result.get("not_sent", ""))
@@ -1349,10 +1352,12 @@ async def _docs_follow_the_call(app: Any, logger: Logger, tasks: list) -> None:
     6 times each on its model (nemotron-3.5-lightning), the turn after such a
     failure, with the server's note saying why, sent the pipeline to
     execute_script every time with these docs in view, and without them once,
-    with a misnamed parameter (3 sent a plain ls, two looked first). Sending the first call back before it ran, with the docs, led to
-    execute_script once, and 4 of 6 sent the pipe again, for a turn more. So
-    the docs join ACTIVE_SERVER_DOCS for the turns that follow, as
-    get_server_docs would have put them, until a reply ends the request.
+    with a misnamed parameter (3 sent a plain ls, two looked first). Sending
+    the first call back before it ran, with the docs, led to execute_script
+    once, and 4 of 6 sent the pipe again, for a turn more. So the docs join
+    ACTIVE_SERVER_DOCS for the turns that follow, as get_server_docs would
+    have put them, until a reply ends the request. The batch is the one the
+    model sent: a call held back for its parameters keeps its server's docs.
     """
     kept = getattr(app, "mcp_dispatch_docs", None)
     if not isinstance(kept, dict):
