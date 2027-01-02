@@ -37,7 +37,7 @@ Two things share the name "dispatch":
 | Layer | Location | Language | Role |
 |-------|----------|----------|------|
 | Interface | `jarvis/dispatch/` | Python | Wraps the Rust binary, translates Python calls to MCP JSON-RPC, surfaces signals to the event loop |
-| Engine | `deps/rust/dispatch` (submodule) | Rust/Tokio | Spawns MCP tool calls in parallel, tracks PIDs, fires INIT/EXIT/REMIND/WAIT/KILL signals |
+| Engine | JarvisOSLinux/dispatch (its own repo) | Rust/Tokio | Spawns MCP tool calls in parallel, tracks PIDs, fires INIT/EXIT/REMIND/WAIT/KILL signals |
 
 One-liner: **Python dispatch wraps Rust dispatch.** The Python package
 docstring (`jarvis/dispatch/__init__.py`) documents this boundary.
@@ -240,8 +240,10 @@ mechanism a packaged install needs — keep it until packaging lands.
 
 ### Rust Dependencies
 
-Submodules under `deps/rust/` — dispatch, dmcp, contextor. Build with
-`cargo build --release` in each directory. Binaries must be on PATH.
+dispatch, dmcp and contextor are repositories of their own
+(JarvisOSLinux/dispatch, /dmcp, /contextor), not tracked here: `deps/` holds
+no submodules on main. Build each with `cargo build --release` (or
+`cargo install --path .`); the binaries must be on PATH.
 
 ## LLM Providers
 
@@ -342,6 +344,8 @@ make check                  # Format + lint + typecheck + tests
 ## Changelog — corrected claims
 
 *2027-01-01:* the ROOT prompts offer `edit_file`, and its path may start with `~/` (Yakup's Test D, and Toufic's finding 1 on 8027fa8: the new actions were in the parser and the handlers, but no prompt named them). Asked to save a three-line summary to `~/jarvis-notes.txt`, the model sent `echo test > ~/jarvis-notes.txt` and then a `printf` with the lines as arguments to the user shell server's `execute_command`, which runs no shell: each printed its text, exited 0 and wrote nothing, and the reply said the file was saved. Both ROOT prompts (`LLM_ROOT_PROMPT` and `LLM_ROOT_PROMPT_NO_CONTEXTOR`) now list `edit_file` beside `analyze_image`, with its format and one line naming EDIT_DONE, EDIT_FAILED and EDIT_ERROR: it creates a file or replaces one piece of it, the user sees the diff on its card, and it is the way to write a file rather than a shell command. `edit_proposal.check` took only an absolute path, and the prompt's own example is `~/notes.txt`: a path that is `~` or starts with `~/` is now the user's home (JARVIS runs as the user); `~alice/…` and a relative path are still refused. Not changed: `web_search`, `web_fetch` and `subtask` are still not in the prompt, and plan mode still refuses an edit. Tests: `TestTheModelIsOfferedIt` and `TestAHomePath` in `tests/test_edit_file.py`; against main all 8 fail (the three refused paths only on the new wording).
+
+*2026-12-31:* the phone page is jarvis-app `41100bf` (jarvis-app#44 and #46), and a stop reaches a shell job. The page took the gateway's 4010 (JARVIS not running, did not answer, closed the connection) for the end of the session and never connected again, so after any JARVIS restart it stayed "Offline" until reloaded; it now tries again (1 s doubling to 15 s), and only 4003, 4008 and 4009 end the session (`JarvisTransport.endsSession`). It also has #386's "Allow for this chat" button. The 2026-12-06 entry's "A stop does not reach a shell job … left to dispatch, dmcp and the shell server" is done there: dmcp#90 ends a call whose caller went away (stdout's reader gone, which is how the root half of an elevated call learns of a kill) and sends the server SIGTERM when dmcp dies (rmcp 3 put the server in a process group of its own, out of dispatch's kill), and mcp-registry#154 stops what a shell call started when the call goes away, Ctrl+C first, then SIGTERM, then SIGKILL. Both take effect once dmcp is rebuilt from main and both shell servers are updated (`dmcp update`). The Rust dependencies are separate repositories, not submodules (the section above said otherwise).
 
 *2026-12-30:* "Allow for this chat" on an elevated card (#353; Yakup's ruling, 2026-12-28, after the 31 cards of the 2026-11-20 calendar session). A card whose calls are all ELEVATED, in `smart` mode, in a known chat, carries `allow_for_chat: true` (`PendingConfirmation.allow_for_chat`, in `confirmation_request` and each `confirmation_list` entry); approving it with `for_chat` (`approve_confirmation {id, for_chat: true}`, the TUI modal's A, the confirmations panel's a, `jarvis confirm allow <id>`) approves it and records each call's server and tool for that chat (`ConfirmationManager._chat_allowed`, in memory only). In `dispatch_send`, after the hooks, FORBIDDEN, constraints and every refusal guard, a call whose level is still ELEVATED and whose server and tool the chat allowed is sent without a card (`allowed_for_chat`); one with a destructive argument rates DANGEROUS and asks. A DANGEROUS card never offers it, nor does `ask_all` (it means asking about every call), nor a request with no chat; `for_chat` on such a card approves that call alone, logged. The allowances end when the chat is left (`SessionManager.switch_listeners` → `keep_only_chat`), deleted (`delete_listeners` → `forget_chat`), `/stop`ped, or JARVIS restarts. The card's block ends "Allowed for the rest of this chat: get-calendar-view (microsoft-365)", and an allowed call says so on the activity line. Tests: `tests/test_allow_for_chat.py`; against main 13 of its 18 fail, the other 5 check what still asks. The stand-in confirmations in `test_stateful_stamp.py` and `test_registry_updates.py` gained the two methods the gate asks.
 
