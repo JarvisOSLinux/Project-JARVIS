@@ -70,8 +70,12 @@ def check(path: str, old: str, new: str, allowed_roots: Optional[list[str]] = No
     """
     if not path:
         raise EditError("the edit names no path")
+    # The user's "~/notes.txt", as the ROOT prompt writes it. JARVIS runs as
+    # the user, so ~ is their home; "~alice/x" and a relative path stay refused.
+    if path == "~" or path.startswith("~/"):
+        path = os.path.expanduser(path)
     if not os.path.isabs(path):
-        raise EditError(f"the path must be absolute, got {path!r}")
+        raise EditError(f"the path must be absolute or start with ~/, got {path!r}")
     target = os.path.realpath(path)
     if allowed_roots and not any(
         target == root or target.startswith(root.rstrip(os.sep) + os.sep)

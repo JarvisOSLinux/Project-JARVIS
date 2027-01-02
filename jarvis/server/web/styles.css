@@ -457,6 +457,13 @@ body {
 
 .permission-action.deny:hover { background: rgba(255, 68, 85, 0.12); }
 
+.permission-action.allow-chat {
+    border-color: var(--primary-dim);
+    color: var(--text-secondary);
+}
+
+.permission-action.allow-chat:hover { background: rgba(0, 200, 255, 0.08); }
+
 /* ── Settings ── */
 #settings-btn {
     width: 36px;

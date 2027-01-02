@@ -789,13 +789,24 @@ function buildPermissionItem(item) {
     denyBtn.textContent = 'Deny';
     denyBtn.addEventListener('click', () => resolveConfirmation(item.id, false));
 
+    // Only a card JARVIS marks: every call on it elevated, never a shell
+    // command or a delete (Project-JARVIS#353).
+    const chatBtn = item.allow_for_chat === true ? document.createElement('button') : null;
+    if (chatBtn) {
+        chatBtn.className = 'permission-action allow-chat';
+        chatBtn.textContent = 'Allow for this chat';
+        chatBtn.title = 'Approve, and run these tools without asking for the rest of this chat';
+        chatBtn.addEventListener('click', () => allowForChat(item.id));
+    }
+    const buttons = () => [approveBtn, ...(chatBtn ? [chatBtn] : []), denyBtn];
+
     if (lines.length <= 1) {
         const tools = document.createElement('div');
         tools.className = 'permission-item-tools';
         tools.textContent = lines.length ? lines[0] : 'Unknown tool';
         approveBtn.textContent = 'Approve';
         approveBtn.addEventListener('click', () => resolveConfirmation(item.id, true));
-        actions.append(approveBtn, denyBtn);
+        actions.append(...buttons());
         el.append(tools, meta, actions);
         return el;
     }
@@ -830,6 +841,8 @@ function buildPermissionItem(item) {
     function syncApprove() {
         const picked = selectedIndices();
         approveBtn.disabled = picked.length === 0;
+        // It allows the whole card, so only while every task is picked.
+        if (chatBtn) chatBtn.disabled = picked.length !== boxes.length;
         approveBtn.textContent = picked.length === boxes.length
             ? `Approve all ${boxes.length}`
             : `Approve ${picked.length} of ${boxes.length}`;
@@ -846,7 +859,7 @@ function buildPermissionItem(item) {
     });
     syncApprove();
 
-    actions.append(approveBtn, denyBtn);
+    actions.append(...buttons());
     el.append(list, meta, actions);
     return el;
 }
@@ -922,6 +935,12 @@ function renderPermissionList(items) {
 
 async function resolveConfirmation(id, approved) {
     await invoke(approved ? 'approve_confirmation' : 'deny_confirmation', { id });
+    await invoke('list_confirmations');
+}
+
+/// Approve, and let the same tools run without a card for the rest of the chat.
+async function allowForChat(id) {
+    await invoke('allow_confirmation_for_chat', { id });
     await invoke('list_confirmations');
 }
 
@@ -1687,7 +1706,7 @@ function forgetPasswordRequests() {
 }
 
 function handleDisconnect(info) {
-    sessionEnded = !!info && info.code >= 4000 && info.code < 5000;
+    sessionEnded = !!info && window.JarvisTransport.endsSession(info.code);
     loseChangesInFlight();
     // Not answerable while offline; it opens again once the list returns.
     if (approvalShownId !== null) {

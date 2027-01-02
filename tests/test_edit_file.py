@@ -550,3 +550,81 @@ class TestTheCardIsFiledUnderItsRequest:
 
         assert (tmp_path / "f.txt").read_text() == "two\n"
         assert kept == [("g1", True)]
+
+
+_FMT = dict(
+    system="Linux",
+    release="7",
+    version="7",
+    machine="x86_64",
+    shell="bash",
+    data_consent_note="",
+)
+
+
+class TestTheModelIsOfferedIt:
+    """Test D (2027-01-01): asked to save a summary to ~/jarvis-notes.txt, the
+    model wrote `echo test > ~/jarvis-notes.txt` through a shell server that
+    runs no shell; it printed the text, wrote nothing, and the reply said the
+    file was saved. edit_file was in the parser and the handler but no ROOT
+    prompt named it."""
+
+    @pytest.mark.parametrize(
+        "name", ["LLM_ROOT_PROMPT_UNIFIED", "LLM_ROOT_PROMPT_UNIFIED_NO_CONTEXTOR"]
+    )
+    def test_both_root_prompts_offer_it(self, name):
+        from jarvis.config import Config
+
+        prompt = getattr(Config, name).format(**_FMT)
+
+        assert "edit_file — " in prompt
+        assert '"action": "edit_file"' in prompt
+        assert '"old": ""' in prompt
+        assert "EDIT_DONE" in prompt
+
+    def test_the_prompts_example_parses_as_the_action(self):
+        import json
+        import re
+
+        from jarvis.config import Config
+
+        prompt = Config.LLM_ROOT_PROMPT_UNIFIED.format(**_FMT)
+        example = re.search(r'\{"action": "edit_file", [^\n]*\}', prompt).group(0)
+        example = example.replace("<the file's text>", "three lines")
+
+        parsed = TaskParser().parse(json.loads(example))
+
+        assert parsed["action"] == "edit_file"
+        assert parsed["path"] == "~/notes.txt" and parsed["old"] == ""
+
+
+class TestAHomePath:
+    def test_a_path_under_home_is_taken(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("HOME", str(tmp_path))
+
+        target = edit_proposal.check("~/jarvis-notes.txt", "", "three\nlines\n")
+
+        assert target == str(tmp_path / "jarvis-notes.txt")
+
+    def test_it_becomes_a_card_for_the_file_in_home(self, app, tmp_path, monkeypatch):
+        monkeypatch.setenv("HOME", str(tmp_path))
+
+        _run(
+            app,
+            {
+                "action": "edit_file",
+                "path": "~/jarvis-notes.txt",
+                "old": "",
+                "new": "one\ntwo\nthree\n",
+            },
+        )
+
+        kwargs = app.confirmation.request_confirmation.await_args.kwargs
+        target = kwargs["dispatch_context"]["edit"]["target"]
+        assert target == str(tmp_path / "jarvis-notes.txt")
+        assert app.fed == []
+
+    @pytest.mark.parametrize("path", ["~alice/notes.txt", "notes.txt", "~notes"])
+    def test_another_users_home_or_a_relative_path_is_refused(self, path):
+        with pytest.raises(edit_proposal.EditError, match="absolute or start with ~/"):
+            edit_proposal.check(path, "", "x")
