@@ -18,6 +18,7 @@
             // The Rust side connects, and reconnects, by itself.
             connect() {},
             reconnect() {},
+            endsSession: () => false,
         };
         return;
     }
@@ -51,6 +52,8 @@
         delete_session:             (a) => ({ type: 'delete_session', id: a.id }),
         list_confirmations:         ()  => ({ type: 'list_confirmations' }),
         approve_confirmation:       (a) => ({ type: 'approve_confirmation', id: a.id }),
+        // Project-JARVIS#353: approve, and allow the card's calls for the chat.
+        allow_confirmation_for_chat: (a) => ({ type: 'approve_confirmation', id: a.id, for_chat: true }),
         deny_confirmation:          (a) => ({ type: 'deny_confirmation', id: a.id }),
         partial_approve_confirmation: (a) => ({
             type: 'partial_approve_confirmation', id: a.id, approved_indices: a.approvedIndices,
@@ -150,6 +153,15 @@
         }
     }
 
+    // 4000-range codes are the gateway ending the session on purpose (refused,
+    // idle timeout, unsafe settings), where connecting again is refused again.
+    // 4010 is JARVIS itself away, as it is while it restarts: a page that
+    // stopped there stayed "Offline" until reloaded (2026-12-30).
+    const UPSTREAM_GONE = 4010;
+    function endsSession(code) {
+        return code >= 4000 && code < 5000 && code !== UPSTREAM_GONE;
+    }
+
     function connect() {
         const scheme = location.protocol === 'https:' ? 'wss:' : 'ws:';
         socket = new WebSocket(`${scheme}//${location.host}/ws`);
@@ -168,9 +180,7 @@
             clearInterval(keepalive);
             state = 'offline';
             emit('ipc-disconnected', { code: e.code, reason: e.reason });
-            // 4000-range codes are the gateway ending the session on purpose
-            // (idle timeout, refused, unsafe settings): do not hammer it.
-            if (e.code >= 4000 && e.code < 5000) { closedByGateway = true; return; }
+            if (endsSession(e.code)) { closedByGateway = true; return; }
             setTimeout(connect, retryMs);
             retryMs = Math.min(retryMs * 2, 15000);
         });
@@ -182,5 +192,6 @@
         listen,
         connect,
         reconnect: () => { if (closedByGateway) connect(); },
+        endsSession,
     };
 })(window);
